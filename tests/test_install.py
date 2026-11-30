@@ -243,6 +243,7 @@ def test_deck_unit_points_at_this_venv_and_waits_for_the_board(home, monkeypatch
     restarts on its own, and the deck waits for a device rather than exiting without one."""
     calls = []
     monkeypatch.setattr(ins, "_systemctl", lambda *a: calls.append(a) or None)
+    monkeypatch.setattr(ins, "deck_extra_missing", lambda: None)               # the deck library is optional here
     lines = []
     ins.install_deck(False, True, lines.append)
     unit = _deck(home).read_text()
@@ -259,6 +260,7 @@ def test_deck_unit_points_at_this_venv_and_waits_for_the_board(home, monkeypatch
 def test_deck_unit_is_written_once_and_removed_whole(home, monkeypatch):
     calls = []
     monkeypatch.setattr(ins, "_systemctl", lambda *a: calls.append(a) or None)
+    monkeypatch.setattr(ins, "deck_extra_missing", lambda: None)               # this is about the unit file,
     said: list[str] = []
     ins.install_deck(True, True, said.append)
     assert "would write" in said[-1] and not _deck(home).exists(), said
@@ -293,6 +295,7 @@ def test_install_and_uninstall_deck_are_opt_in(home, monkeypatch):
     """`--deck` names one wiring and nothing else: no hooks touched, no collector unit, and the same said back."""
     calls = []
     monkeypatch.setattr(ins, "_systemctl", lambda *a: calls.append(a) or None)
+    monkeypatch.setattr(ins, "deck_extra_missing", lambda: None)
     args = dict(claude=False, pi=False, collector=False, mcp=False, deck=True, dry_run=False, force=False)
     ins.cmd_install(type("A", (), dict(no_start=False, hub=None, token=None, **args))())
     assert _deck(home).is_file() and not (home / ".claude" / "settings.json").exists()
@@ -341,6 +344,7 @@ def test_doctor_checks_the_deck_only_once_its_unit_is_installed(home, monkeypatc
 def test_doctor_says_what_a_replug_costs_under_wsl(home, monkeypatch):
     monkeypatch.setattr(ins, "_systemctl", lambda *a: None)
     monkeypatch.setattr(ins.shutil, "which", lambda c: None)
+    monkeypatch.setattr(ins, "deck_extra_missing", lambda: None)
     monkeypatch.setattr("ctxswitch.common.wsl.is_wsl", lambda: True)
     from ctxswitch.common.config import Config
     cfg = Config(); cfg.hub.url = "http://127.0.0.1:9"
