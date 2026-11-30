@@ -184,9 +184,11 @@ def prompt_check_group(command: str) -> dict[str, Any]:
     return {"hooks": [{"type": "command", "command": f"{exe} prompt-check", "timeout": 3}]}
 
 
-def merge_hooks(settings: dict[str, Any], command: str) -> dict[str, Any]:
+def merge_hooks(settings: dict[str, Any], command: str, misplace: bool = True) -> dict[str, Any]:
     """settings with exactly one spooled ctx-hook group per event in hook.EVENTS, plus the two synchronous ones
-    (the briefing on SessionStart, the prompt check on UserPromptSubmit); everything else as it was."""
+    (the briefing on SessionStart, the prompt check on UserPromptSubmit); everything else as it was. With ``misplace``
+    off the check's group isn't added — and since every group of ours is rebuilt here, one left over from an earlier
+    install drops out with it, while every group that isn't ours (the plain spooled one included) stays as it was."""
     out = json.loads(json.dumps(settings))
     hooks = out.setdefault("hooks", {})
     for ev in hook.EVENTS:
@@ -195,7 +197,7 @@ def merge_hooks(settings: dict[str, Any], command: str) -> dict[str, Any]:
         groups.append({"matcher": "|".join(hook.DIALOG_TOOLS)} | group if ev == "PreToolUse" else group)
         if ev == "SessionStart":
             groups.append(brief_group(command))
-        elif ev == "UserPromptSubmit":
+        elif ev == "UserPromptSubmit" and misplace:
             groups.append(prompt_check_group(command))
         hooks[ev] = groups
     return out
@@ -233,15 +235,20 @@ def profile_settings(cfg=None) -> list[tuple[str, Path]]:
     return out
 
 
-def install_claude(st: State, dry: bool, log, settings: Path | None = None, key: str = "claude") -> None:
+def install_claude(st: State, dry: bool, log, settings: Path | None = None, key: str = "claude",
+                   misplace: bool | None = None) -> None:
+    """The hooks for one settings.json. ``misplace`` is the config's switch: left to None it's read from the config,
+    so `ctx install` takes the prompt check back out when it's off rather than quietly leaving it installed."""
     p = settings or claude_settings()
     raw = p.read_bytes() if p.exists() else None
     cur = json.loads(raw) if raw and raw.strip() else {}
-    new = merge_hooks(cur, hook_command())
+    misplace = load().misplace if misplace is None else misplace
+    new = merge_hooks(cur, hook_command(), misplace)
     if new == cur:
         log(f"claude: hooks already in {p}"); return
     if dry:
-        log(f"claude: would add ctx-hook for {', '.join(hook.EVENTS)} to {p}"); return
+        log(f"claude: would add ctx-hook for {', '.join(hook.EVENTS)} to {p}" +
+            ("" if misplace else " (no prompt check: misplace is off)")); return
     rec = st.d.get(key)
     if not rec or rec.get("settings") != str(p):            # first install: keep the original
         backup = None
@@ -544,9 +551,13 @@ def _agy_entry(entry: Any, want: dict[str, list[dict[str, Any]]]) -> dict[str, A
     return out
 
 
-def install_agy_hooks(st: State, dry: bool, log, path: Path | None = None) -> None:
+def install_agy_hooks(st: State, dry: bool, log, path: Path | None = None, misplace: bool | None = None) -> None:
     """Our one named hook in agy's GLOBAL hooks.json, which fires for every agy session on this host. Every other
-    named hook is kept as it was; a file that isn't a JSON object is left alone."""
+    named hook is kept as it was; a file that isn't a JSON object is left alone.
+
+    ``misplace`` changes nothing here: agy's wrong-window check rides on its PreInvocation handler, which also
+    delivers that conversation's inbox, so there is no prompt-check entry to leave out. The switch turns that check
+    off inside `ctx-hook agy PreInvocation` instead (hook.prompt_check)."""
     p = path or agy_hooks_json()
     if not agy_config_dir().is_dir():
         log("agy hooks: ~/.gemini/config not found; skipped"); return
@@ -936,7 +947,7 @@ def doctor(cfg: Config | None = None) -> list[Check]:
         if harness == "claude":
             for key, sp_ in profile_settings(cfg):
                 name = next((pr.name for pr in cfg.claude_profiles if pr.config_dir and pr.home / "settings.json" == sp_), None)
-                out.append(_check_claude(sp_, f"claude hooks [{name}]" if name else "claude hooks"))
+                out.append(_check_claude(sp_, f"claude hooks [{name}]" if name else "claude hooks", cfg.misplace))
         else:
             out.append(check())
     if agy_config_dir().is_dir():                           # agy has run here: its hooks are ours to check
@@ -964,7 +975,7 @@ def doctor(cfg: Config | None = None) -> list[Check]:
     return out
 
 
-def _check_claude(p: Path | None = None, label: str = "claude hooks") -> Check:
+def _check_claude(p: Path | None = None, label: str = "claude hooks", misplace: bool = True) -> Check:
     p = p or claude_settings()
     try:
         hooks = json.loads(p.read_text()).get("hooks", {}) if p.exists() else {}
@@ -972,15 +983,18 @@ def _check_claude(p: Path | None = None, label: str = "claude hooks") -> Check:
         return Check("✗", label, f"{p} is not valid JSON")
     cmds = {ev: [h.get("command", "") for g in hooks.get(ev, []) if _ours(g) for h in g["hooks"]] for ev in hook.EVENTS}
     missing = [ev for ev, c in cmds.items() if not c]
+    check = any(" prompt-check" in c for c in cmds.get("UserPromptSubmit", []))
     if not any(" brief claude" in c for c in cmds.get("SessionStart", [])):
         missing.append("SessionStart (briefing)")
-    if not any(" prompt-check" in c for c in cmds.get("UserPromptSubmit", [])):
+    if misplace and not check:                                  # off means off: a missing check isn't worth flagging
         missing.append("UserPromptSubmit (prompt check)")
     if missing:
         return Check("✗", label, f"missing for {', '.join(missing)}", "ctx install --claude")
     exe = next(iter(cmds.values()))[0].split()[0]
     if not os.access(exe, os.X_OK):
         return Check("✗", label, f"{exe} not executable", "ctx install --claude (re-points the hooks)")
+    if check and not misplace:                                  # it would still run on every prompt: install takes it back
+        return Check("!", label, "misplace is off but its hook is still installed", "ctx install")
     return Check("✓", label, f"{len(hook.EVENTS)} events -> {exe}")
 
 

@@ -86,6 +86,89 @@ class FakeHub:
         return self.reply
 
 
+# -- the misplace switch ----------------------------------------------------------------------------------------
+def _off():
+    """The same config with the wrong-window check switched off (`misplace = false` at the top of config.toml)."""
+    cfg = Cfg()
+    cfg.misplace = False
+    return cfg
+
+
+def test_the_check_is_on_unless_the_config_says_otherwise():
+    assert Cfg().misplace is True                                    # and Config's default, so today changes nothing
+
+
+@pytest.mark.parametrize("f", ['misplace = false\n', 'notify = true\nmisplace = false\n',
+                               'misplace = false\n[hub]\nurl = "http://h:1"\n'])
+def test_load_reads_misplace_from_the_top_of_the_file(tmp_path, f):
+    """Top level, read the way `notify` is, and absent from the file = still on."""
+    from ctxswitch.common.config import load
+    p = tmp_path / "config.toml"
+    p.write_text(f)
+    assert load(p).misplace is False
+    p.write_text('notify = true\n')
+    assert load(p).misplace is True
+
+
+def test_misplace_under_a_table_is_not_the_switch(tmp_path):
+    """A [hub] or [collector] misplace isn't the top-level one: reading it would silently leave the check on."""
+    from ctxswitch.common.config import load
+    p = tmp_path / "config.toml"
+    for table in ("hub", "collector"):
+        p.write_text(f'[{table}]\nmisplace = false\n')
+        assert load(p).misplace is True, table
+
+
+@pytest.mark.parametrize("harness,ev", [("claude", {"session_id": "s1", "hook_event_name": "UserPromptSubmit",
+                                                    "prompt": PROMPT}),
+                                        ("agy", {"conversationId": "s1", "lastUserInput": PROMPT})])
+def test_off_asks_nothing_of_either_harness(conf, harness, ev):
+    hub = FakeHub(OTHER)
+    assert hook.prompt_check(ev, cfg=_off(), client=hub, path=conf.path, harness=harness) is None
+    assert hub.checks == [] and _silent(conf.path)
+
+
+def test_off_never_opens_the_re_send_ledger(conf, monkeypatch):
+    """The switch is read before the check's own work: no ledger read (which would prune and rewrite this file), no
+    hub POST, nothing — so a stale entry sits there untouched until the check is on again."""
+    def boom(*a, **k):
+        raise AssertionError("the check's own work is reached with misplace off")
+
+    monkeypatch.setattr(hook, "_confirm_load", boom)
+    monkeypatch.setattr(hook, "_confirm_save", boom)
+    monkeypatch.setattr(hook, "_resend", boom)
+    _ledger(conf.path, _hash(), conf.clock.t - 61)
+    before = conf.path.read_bytes()
+    hub = FakeHub(OTHER)
+    assert hook.prompt_check(_ev(), cfg=_off(), client=hub, path=conf.path) is None
+    assert hub.checks == [] and conf.path.read_bytes() == before
+
+
+def test_an_on_config_still_blocks_an_other_verdict(conf):
+    hub = FakeHub(OTHER)
+    assert hook.prompt_check(_ev(), cfg=Cfg(), client=hub, path=conf.path) == REASON
+
+
+def test_the_hook_command_is_silent_when_the_switch_is_off(conf, capsys, monkeypatch, home):
+    hub = FakeHub(OTHER)
+    monkeypatch.setattr("ctxswitch.common.config.load", lambda *a: _off())
+    monkeypatch.setattr("ctxswitch.client.hubclient.HubClient", lambda cfg: hub)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_ev())))
+    assert hook.main(["prompt-check"]) == 0
+    assert capsys.readouterr().out == "" and hub.checks == []
+
+
+def test_agys_first_pre_invocation_is_silent_when_the_switch_is_off(conf, capsys, monkeypatch, home):
+    """agy's turn start delivers its inbox and then asks the same question; off leaves the turn alone."""
+    hub = FakeHub(OTHER)
+    monkeypatch.setattr("ctxswitch.common.config.load", lambda *a: _off())
+    monkeypatch.setattr("ctxswitch.client.hubclient.HubClient", lambda cfg: hub)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"conversationId": "s1", "invocationNum": 0,
+                                                              "lastUserInput": PROMPT, "cwd": "/r"})))
+    assert hook.main(["agy", "PreInvocation"]) == 0
+    assert json.loads(capsys.readouterr().out) == {} and hub.checks == []
+
+
 # -- the block path ---------------------------------------------------------------------------------------------
 def test_block_path_records_the_hash_and_returns_the_reason(conf):
     hub = FakeHub(OTHER)

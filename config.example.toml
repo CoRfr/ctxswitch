@@ -78,6 +78,8 @@ disable_thinking = true
 # metrics_host = ""                   # the board's metrics panel host; "" = the one with the most GPUs
 # popup_sound = "eep"                 # the pop-up chime; "" = silent
 # popup_sound_when = "misplaced"      # "misplaced": only a wrong-window prompt or drift; "always": every ctx pop-up
+# misplace = true                     # the wrong-window check before a prompt reaches the agent (ctx-hook
+                                      # prompt-check); false never asks the hub, and `ctx install` takes its hook back out
 
 notify = true                         # tmux pop-up on this machine for each new question or dialog
 notify_idle = false                   # ... and when an agent finishes its turn

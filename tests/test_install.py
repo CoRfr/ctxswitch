@@ -671,3 +671,117 @@ def test_doctor_checks_agy_hooks(home, monkeypatch):
     ins.agy_hooks_json().write_text("{not json")
     (c,) = [c for c in ins.doctor(cfg) if c.name == "agy hooks"]
     assert c.status == "!" and "not valid JSON" in c.detail
+
+
+# -- misplace = false: the prompt check's hook stays out, and comes back out -----------------------------------
+def _off_cfg():
+    from ctxswitch.common.config import Config
+    cfg = Config()
+    cfg.misplace = False
+    return cfg
+
+
+def _ours(groups):
+    """One group per entry: (carries a prompt-check command, carries another command of ours)."""
+    return [(any(" prompt-check" in str(h.get("command", "")) for h in g.get("hooks", [])),
+             any(" prompt-check" not in str(h.get("command", "")) for h in g.get("hooks", [])))
+            for g in groups if ins._ours(g)]
+
+
+def test_misplace_off_takes_the_prompt_check_group_back_out(home, monkeypatch):
+    """Off means off: an install with the switch off leaves the check out, and one left behind by an earlier install
+    goes with the rest of ours — while every group that isn't ours, and our own plain spool group on the same event,
+    stay exactly as they were."""
+    monkeypatch.setattr(ins, "load", lambda *a: _off_cfg())
+    p = home / ".claude" / "settings.json"
+    p.write_text(ORIGINAL)
+    _run(ins.install_claude, misplace=True)                                      # on: as it has always been
+    assert _ours(_settings(home)["hooks"]["UserPromptSubmit"]) == [(False, True), (True, False)]
+    _run(ins.install_claude, misplace=False)                                     # then the switch is turned off
+    s = _settings(home)
+    assert _ours(s["hooks"]["UserPromptSubmit"]) == [(False, True)]              # only the spool group of ours left
+    assert s["model"] == "opus" and s["hooks"]["SessionStart"][0] == SAINT       # theirs, and every other event
+    for ev in hook.EVENTS:                                               # every event still spools as before
+        assert [g for g in s["hooks"][ev] if not ins._ours(g)] == [g for g in _settings(home)["hooks"][ev]
+                                                                   if not ins._ours(g)]
+        assert any(h.get("async") is True for g in s["hooks"][ev] if ins._ours(g) for h in g["hooks"]), ev
+    before = p.read_bytes()
+    assert "already" in _run(ins.install_claude, misplace=False)[0]              # and the second one changes nothing
+    assert p.read_bytes() == before
+
+
+def test_misplace_on_puts_the_group_back(home, monkeypatch):
+    monkeypatch.setattr(ins, "load", lambda *a: _off_cfg())
+    p = home / ".claude" / "settings.json"
+    p.write_text(ORIGINAL)
+    _run(ins.install_claude, misplace=False)
+    assert _ours(_settings(home)["hooks"]["UserPromptSubmit"]) == [(False, True)]
+    monkeypatch.setattr(ins, "load", lambda *a: type("C", (), {"misplace": True})())
+    _run(ins.install_claude)                                                     # the switch back on, or nothing given
+    assert _ours(_settings(home)["hooks"]["UserPromptSubmit"]) == [(False, True), (True, False)]
+    _run(ins.install_claude)
+    assert "already" in _run(ins.install_claude)[-1]
+    assert _ours(_settings(home)["hooks"]["UserPromptSubmit"]) == [(False, True), (True, False)]
+
+
+def test_install_takes_the_switch_from_the_config_when_given_nothing(home, monkeypatch):
+    """`ctx install` reads misplace itself: the same settings and the same command must not leave the check
+    installed on a host that turned it off."""
+    p = home / ".claude" / "settings.json"
+    cfg = home / "config.toml"
+    cfg.write_text("misplace = false\n")
+    monkeypatch.setenv("CTXSWITCH_CONFIG", str(cfg))
+    _run(ins.install_claude)
+    assert _ours(_settings(home)["hooks"]["UserPromptSubmit"]) == [(False, True)]
+
+
+def test_misplace_off_leaves_agys_hooks_alone(home):
+    """agy's check rides on its PreInvocation handler, which also delivers that conversation's inbox, so there is no
+    entry to leave out — the switch lives in the hook instead (test_misplace_hook.py). Install says the same thing
+    either way."""
+    p = _gemini(home, THEIRS)
+    off = _run(ins.install_agy_hooks, misplace=False)
+    assert p.is_file() and "added to" in off[0]
+    assert _entry(home)["PreInvocation"] == [{"type": "command", "timeout": 5,
+                                             "command": f"{ins.hook_exe()} agy PreInvocation"}]
+    before = p.read_bytes()
+    assert "already" in _run(ins.install_agy_hooks)[0] and p.read_bytes() == before
+
+
+def test_doctor_says_nothing_about_the_prompt_check_when_misplace_is_off(home):
+    """off + absent = ✓, not ✗; off + still installed = the ! that sends you to ctx install; on = as it was."""
+    p = home / ".claude" / "settings.json"
+    p.write_text(ORIGINAL)
+    _run(ins.install_claude)
+    assert ins._check_claude(p, misplace=True).status == "✓"
+    s = _settings(home)
+    s["hooks"]["UserPromptSubmit"] = [g for g in s["hooks"]["UserPromptSubmit"] if "prompt-check" not in str(g)]
+    p.write_text(json.dumps(s))
+    assert ins._check_claude(p).status == "✗"                              # on: it's still expected
+    assert ins._check_claude(p, misplace=False).status == "✓"              # off: its absence is the point
+    s["hooks"]["UserPromptSubmit"].append(ins.prompt_check_group(ins.hook_command()))
+    p.write_text(json.dumps(s))
+    c = ins._check_claude(p, misplace=False)
+    assert c.status == "!" and c.detail == "misplace is off but its hook is still installed" and c.fix == "ctx install"
+    assert ins._check_claude(p, misplace=True).status == "✓"               # on: and it's exactly right
+
+
+def test_doctor_reports_the_switch_for_every_profile(home, monkeypatch):
+    monkeypatch.setattr(ins, "_systemctl", lambda *a: None)
+    monkeypatch.setattr(ins.shutil, "which", lambda c: "/usr/bin/" + c)          # both harnesses present to check
+    from ctxswitch.common.config import Config, ClaudeProfile
+    cfg = Config(); cfg.hub.url = "http://127.0.0.1:9"
+    cfg.claude_profiles = [ClaudeProfile(name="max", config_dir=str(home / ".claude-max"))]
+    (home / ".claude-max").mkdir()
+    paths = [("claude", home / ".claude" / "settings.json"), ("claude:max", home / ".claude-max" / "settings.json")]
+    for key, sp_ in paths:                                        # both accounts wired with the check on
+        _run(ins.install_claude, settings=sp_, key=key, misplace=True)
+    assert {c.status for c in ins.doctor(cfg) if c.name.startswith("claude hooks")} == {"✓"}
+    cfg.misplace = False                                          # off, and both settings still carry the hook
+    checks = {c.name: c for c in ins.doctor(cfg)}
+    assert {n: c.status for n, c in checks.items() if n.startswith("claude hooks")} == \
+           {"claude hooks [max]": "!", "claude hooks": "!"}       # every profile, not just the default one
+    assert all(c.fix == "ctx install" for c in checks.values() if c.name.startswith("claude hooks"))
+    for key, sp_ in paths:                                        # off and now absent: nothing to flag at all
+        _run(ins.install_claude, settings=sp_, key=key, misplace=False)
+    assert {c.status for c in ins.doctor(cfg) if c.name.startswith("claude hooks")} == {"✓"}
