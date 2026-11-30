@@ -227,12 +227,7 @@ def prompt_check(d: dict, *, cfg=None, client=None, path: Path | None = None, ha
 
     ``harness`` only picks the session key and where the text lives: Claude's UserPromptSubmit carries "prompt",
     Antigravity's PreInvocation(0) carries the turn's prompt in "lastUserInput". ``misplace = false`` in the config
-    stops the check for either harness right here: no ledger read or write, no hub, nothing."""
-    from ctxswitch.common.config import load
-    from ctxswitch.common.schema import session_key
-    cfg = cfg or load()
-    if not cfg.misplace:                                                    # the switch is off: every prompt goes through
-        return None
+    stops the check for either harness as soon as the config is read, before the ledger or the hub: nothing at all."""
     if harness == "claude":
         sid, prompt = d.get("session_id"), d.get("prompt")
         if d.get("hook_event_name") != "UserPromptSubmit":
@@ -242,6 +237,11 @@ def prompt_check(d: dict, *, cfg=None, client=None, path: Path | None = None, ha
     if not isinstance(sid, str) or not sid or "/" in sid:
         return None
     if not isinstance(prompt, str) or not prompt.strip() or _misplace_skip(prompt):
+        return None
+    from ctxswitch.common.config import load
+    from ctxswitch.common.schema import session_key
+    cfg = cfg or load()
+    if not cfg.misplace:                                                    # off: every prompt goes through untouched
         return None
     now = _now()
     path = CONFIRM_FILE if path is None else path
