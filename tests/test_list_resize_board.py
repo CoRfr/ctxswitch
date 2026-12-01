@@ -123,3 +123,22 @@ def test_the_brackets_are_bound_and_documented():
     entry = next(e for e in tui.HELP_KEYS if "left_square_bracket" in e[0])
     assert "right_square_bracket" in entry[0] and "backslash" in entry[0]
     assert any(shown == "[ ] \\" for _, shown, _ in tui.HELP_KEYS)
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_keeps_the_hovered_row_and_does_not_replace_an_unchanged_tooltip(monkeypatch, tmp_path):
+    """The list is cleared and refilled on every refresh, and DataTable.clear() moves the hover to row 0: the tooltip
+    switched rows and the shown one vanished a moment after it appeared (2026-12-01)."""
+    from textual.coordinate import Coordinate
+    app = _list_board(monkeypatch, tmp_path, n=3)
+    async with app.run_test(size=(62, 79)) as pilot:
+        await pilot.pause()
+        t = _table(app)
+        t.hover_coordinate = Coordinate(2, 3)
+        await pilot.pause()
+        tip = t.tooltip
+        assert tip and tip == app.tip_for("laptop/claude/s3")           # row 3's words, not row 1's
+        app.render_table()
+        await pilot.pause()
+        assert t.hover_coordinate.row == 2                             # still the row under the mouse
+        assert t.tooltip is tip                                        # the same object: never reassigned

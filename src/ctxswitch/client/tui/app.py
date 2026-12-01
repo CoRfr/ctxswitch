@@ -507,13 +507,23 @@ class Board(DataTable):
     """The session list, with a tooltip that follows the row under the mouse (a DataTable has one tooltip, not one
     per row)."""
 
+    rebuilding = False                                  # render_table is clearing + refilling: hover is not the mouse
+
     def watch_hover_coordinate(self, old, value) -> None:
         super().watch_hover_coordinate(old, value)
+        if not self.rebuilding:
+            self.sync_tooltip()
+
+    def sync_tooltip(self) -> None:
+        """The tooltip of the row under the mouse, reassigned only when its text changes: a new value hides the shown
+        tooltip, and every refresh rebuilt the rows, so it vanished a moment after it appeared (2026-12-01)."""
         try:
-            key = self.coordinate_to_cell_key(value).row_key.value
+            key = self.coordinate_to_cell_key(self.hover_coordinate).row_key.value
         except Exception:                               # noqa: BLE001 - off the rows
             key = None
-        self.tooltip = self.app.tip_for(key) if key else None
+        tip = self.app.tip_for(key) if key else None
+        if tip != self.tooltip:
+            self.tooltip = tip
 
 
 KEY_NAMES = {"enter": "↵", "slash": "/", "question_mark": "?", "dollar_sign": "$"}
@@ -1415,6 +1425,8 @@ class CtxApp(App):
         prev = self.selected
         width = self._label_width()
         looked = ({self.visible_key} if self.visible_key else set()) | self.on_screen   # what its seen column says "now"
+        hover = t.hover_coordinate                     # clear() moves it to row 0, which would swap the tooltip
+        t.rebuilding = True
         t.clear()
         visible = self._visible()
         rows = 0
@@ -1513,6 +1525,11 @@ class CtxApp(App):
                 pass
         elif visible:
             self.selected = visible[0]["key"]
+        if hover.row < t.row_count:
+            t.hover_coordinate = hover                  # the mouse hasn't moved: the same row stays hovered
+        t.rebuilding = False
+        if isinstance(t, Board):
+            t.sync_tooltip()                            # same row, maybe new text (its ages); unchanged text stays shown
         self.control.push_state()                       # whoever is watching mirrors the row list live
 
     def on_resize(self) -> None:
