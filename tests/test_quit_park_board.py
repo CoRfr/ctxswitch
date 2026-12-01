@@ -159,14 +159,14 @@ def _quit_file():
         return None
 
 
-def _park_screen(app, keys, mid_of=None, failed=()):
+def _park_screen(app, keys, mid_of=None, failed=(), idle_at_send=()):
     """A mounted ParkScreen over a running board, one row a session — the same items ``park_busy`` would have built,
     with the hub's side of them: each mid is a message the fake carried, queued until the test moves it."""
     items = []
     for k in keys:
         mid = (mid_of or {}).get(k)
         title = fmt.display_title(next((s for s in app.sessions if s["key"] == k), {"key": k})) or k
-        items.append({"key": k, "title": title, "mid": mid,
+        items.append({"key": k, "title": title, "mid": mid, "was_busy": k not in idle_at_send,
                       **({"failed": "no such session"} if k in failed else {})})
         if mid is not None:
             app.client._next = max(app.client._next, mid + 1)
@@ -226,7 +226,7 @@ async def test_outside_tmux_Q_just_exits(monkeypatch):
 
 
 # -- p: who gets a park message -------------------------------------------------------------------------------------
-async def test_p_sends_the_park_message_once_to_each_busy_agent_and_nobody_else(monkeypatch):
+async def test_p_sends_the_park_message_once_to_every_live_agent_and_never_an_ended_or_remote_one(monkeypatch):
     rows = [_sess(KB, status="busy"), _sess(KB + "b", status="busy"), _sess(WB, status="waiting"), _sess(IB),
             _sess(EB, status="ended", ended=True), _sess(XB, status="busy", ended=False)]
     ps = [_pane(s["key"], i) for i, s in enumerate(rows) if s["key"] != XB]      # the devbox one has no window here
@@ -235,17 +235,18 @@ async def test_p_sends_the_park_message_once_to_each_busy_agent_and_nobody_else(
     async with app.run_test(size=(70, 30)) as pilot:
         await pilot.pause(0.5)
         await pilot.press("Q"); await pilot.pause(0.3)
-        assert app.screen.busy == 2, "the two working ones in this tmux"
+        assert app.screen.busy == 4, "busy, busy, waiting and idle in this tmux: every live one"
         await pilot.press("p"); await pilot.pause(0.8)
-    assert app.client.sent == [(KB, tui.PARK_MESSAGE), (KB + "b", tui.PARK_MESSAGE)]
+    assert sorted(app.client.sent) == sorted((k, tui.PARK_MESSAGE) for k in (KB, KB + "b", WB, IB))
     assert killed == [], "the quit waits on the answers"
     assert _quit_file() is None
 
 
-async def test_p_with_nothing_working_is_n(monkeypatch):
+async def test_p_with_nothing_live_is_n(monkeypatch):
     """N == 0: there is nobody to ask, and the screen says so on its p line."""
     killed: list = []
-    app = _board(monkeypatch, [_sess(IB), _sess(WB, status="waiting")], killed=killed)
+    # live, but on another host with no window here: nothing in THIS tmux to park (and no cold-start Start screen)
+    app = _board(monkeypatch, [_sess(XB, status="busy"), _sess(EB, status="ended", ended=True)], panes=[], killed=killed)
     async with app.run_test(size=(70, 30)) as pilot:
         await pilot.pause(0.5)
         await pilot.press("Q"); await pilot.pause(0.3)
@@ -253,7 +254,23 @@ async def test_p_with_nothing_working_is_n(monkeypatch):
         await pilot.press("p"); await pilot.pause(0.5)
     assert app.client.sent == [] and len(killed) == 1
     assert _quit_file()["mode"] == "park"
-    assert [s["key"] for s in _quit_file()["sessions"]] == [IB, WB]
+
+
+async def test_one_idle_when_told_is_parked_by_its_reply_not_by_still_being_idle(monkeypatch):
+    """Idle at the moment p sent it, a session is idle the instant the message lands too: that proves nothing. It
+    counts once its turn is over (the hub has its reply), not on delivery."""
+    app = _board(monkeypatch, [_sess(IB)])
+    async with app.run_test(size=(70, 30)) as pilot:
+        await pilot.pause(0.5)
+        screen, seen = _park_screen(app, [IB], {IB: 1}, idle_at_send={IB})
+        await pilot.pause(0.2)
+        app.client.delivered(IB)                                # in, but its turn hasn't run yet
+        await _look(screen, pilot)
+        assert screen.states[IB] == "parking…", "delivered + idle is not parked for one that was idle already"
+        app.client.reply(IB, "committed the docs edit; nothing else open")    # its turn ended, no PARKED word
+        await _look(screen, pilot)
+        await pilot.pause(0.3)
+    assert screen.states[IB] == "idle (parked)" and seen == ["all"]
 
 
 # -- the park screen's rows -----------------------------------------------------------------------------------------

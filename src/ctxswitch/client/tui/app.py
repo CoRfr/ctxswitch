@@ -685,8 +685,8 @@ class Confirm(ModalScreen):
 
 
 class QuitScreen(ModalScreen):
-    """Q: how to quit. One key — n ends every agent at once, p asks the working ones to checkpoint first, anything
-    else (Esc included) cancels. With nothing working there is nothing to park, so p is n and says so. Dismisses
+    """Q: how to quit. One key — n ends every agent at once, p asks every live one to checkpoint first, anything
+    else (Esc included) cancels. With nothing live there is nothing to park, so p is n and says so. Dismisses
     "now", "park" or None."""
     DEFAULT_CSS = """
     QuitScreen { align: center bottom; background: $background 30%; }
@@ -704,8 +704,8 @@ class QuitScreen(ModalScreen):
     def body(self) -> Text:
         t = Text(f"quit {self.agents} agent(s)?  ", style="bold")
         t.append("[n] now — end every agent at once\n")
-        who = "nothing is working, so this is the same as [n]" if not self.busy else \
-              f"the {self.busy} working {'one' if self.busy == 1 else 'ones'} to checkpoint"
+        who = "nothing is live, so this is the same as [n]" if not self.busy else \
+              f"all {self.busy} live {'session' if self.busy == 1 else 'sessions'} to checkpoint"
         t.append(f"[p] park — ask {who}, then quit\n")
         t.append("Esc cancel", style="dim")
         return t
@@ -808,8 +808,9 @@ class ParkScreen(ModalScreen):
                 elif m["status"] == "replied" and (m.get("reply") or "").lstrip().lower().startswith("parked"):
                     said = (m["reply"].split(":", 1)[1] if ":" in m["reply"] else m["reply"][len("parked"):]).strip()
                     self.states[key] = f"parked: {fmt.one_line(said, 60)}"
-                elif m["status"] in ("delivered", "replied") and fmt.session_state(s) == "idle":
-                    self.states[key] = "idle (parked)"
+                elif fmt.session_state(s) == "idle" and (m["status"] == "replied" or
+                                                         (m["status"] == "delivered" and it.get("was_busy", True))):
+                    self.states[key] = "idle (parked)"   # one that was idle already must finish the turn it got
                 break
         if self.quitting:
             return                                  # the answer is already given; the rows just refresh
@@ -2774,8 +2775,8 @@ class CtxApp(App):
         ps = tmux.panes()
         agents = tmux.agent_panes(ps)
         keys = {p.key for p in agents}
-        busy = sum(1 for x in self.sessions if x["key"] in keys and x.get("live_status") == "busy")
-        self.push_screen(QuitScreen(len(agents), busy), self._quit_chosen)
+        live = sum(1 for x in self.sessions if x["key"] in keys and fmt.session_state(x) in ("busy", "waiting", "idle"))
+        self.push_screen(QuitScreen(len(agents), live), self._quit_chosen)   # the count _live_here will park
 
     def _quit_chosen(self, mode: str | None) -> None:
         """What Q's screen answered: now, park, or nothing."""
@@ -2784,19 +2785,19 @@ class CtxApp(App):
         live = self._live_here()
         if mode == "now":
             self._quit_now(live, "now"); return
-        busy = [s for s in live if s.get("live_status") == "busy"]
-        if not busy:                                # nothing working: park is now, and the screen said so
+        if not live:                                # nothing live: park is now, and the screen said so
             self._quit_now(live, "park"); return
-        self.park_busy(busy)
+        self.park_busy(live)                        # every live one, idle and waiting too (the operator, 2026-12-01)
 
     @work(exclusive=True, group="park", thread=True)
     def park_busy(self, busy: list[dict]) -> None:
-        """p: one park message to each working agent — to nothing else, since an idle one has nothing going on to
-        stop and a waiting one is stopped already, on its question. A message that won't send is shown as failed and
-        never counts as parked, so the screen asks before quitting rather than waiting on it forever."""
+        """p: one park message to every live agent — busy, idle and waiting alike (the operator, 2026-12-01: an idle
+        one may still hold uncommitted work, and a waiting one is told too). A message that won't send is shown as
+        failed and never counts as parked, so the screen asks before quitting rather than waiting on it forever."""
         items = []
         for s in busy:
-            it = {"key": s["key"], "title": fmt.display_title(s) or fmt.short_key(s), "mid": None}
+            it = {"key": s["key"], "title": fmt.display_title(s) or fmt.short_key(s), "mid": None,
+                  "was_busy": s.get("live_status") == "busy"}   # idle at send: idle proves nothing until it replies
             try:
                 it["mid"] = self.client.send(s["key"], PARK_MESSAGE, self.this_host)
             except Exception as e:                  # noqa: BLE001 - a session the hub won't take a message from
