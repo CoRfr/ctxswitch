@@ -94,15 +94,17 @@ def _off():
     return cfg
 
 
-def test_the_check_is_on_unless_the_config_says_otherwise():
+def test_the_check_is_on_unless_the_config_says_otherwise(monkeypatch):
+    monkeypatch.delenv("CTXSWITCH_MISPLACE", raising=False)          # its default now comes from there
     assert Cfg().misplace is True                                    # and Config's default, so today changes nothing
 
 
 @pytest.mark.parametrize("f", ['misplace = false\n', 'notify = true\nmisplace = false\n',
                                'misplace = false\n[hub]\nurl = "http://h:1"\n'])
-def test_load_reads_misplace_from_the_top_of_the_file(tmp_path, f):
-    """Top level, read the way `notify` is, and absent from the file = still on."""
+def test_load_reads_misplace_from_the_top_of_the_file(tmp_path, monkeypatch, f):
+    """Top level, read the way `notify` is, and absent from the file = still on (the default, not the environment)."""
     from ctxswitch.common.config import load
+    monkeypatch.delenv("CTXSWITCH_MISPLACE", raising=False)
     p = tmp_path / "config.toml"
     p.write_text(f)
     assert load(p).misplace is False
