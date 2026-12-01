@@ -232,7 +232,8 @@ async def test_n_on_this_host_goes_on_to_the_local_picker(monkeypatch):
         await pilot.pause(0.5)
         await pilot.press("n"); await pilot.pause(0.4)
         _key_press(app.screen, "1"); await pilot.pause(0.4)      # "laptop (here)"
-        assert [o[1] for o in app.screen.options] == ["claude", "pi", "agy", "shell"]     # today's picker
+        # today's picker: all four, because conftest says the three harnesses are on PATH (see _every_harness_present)
+        assert [o[1] for o in app.screen.options] == ["claude", "pi", "agy", "shell"]
         _key_press(app.screen, "4"); await pilot.pause(0.4)
         assert app.input_mode == "new:shell:" and app.query_one("#filter").value == "/x"
         tui.CtxApp.on_input_submitted(app, type("E", (), {"value": "/x"})())

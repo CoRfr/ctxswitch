@@ -1,10 +1,20 @@
 import json
 import os
+import shutil
 import socket
 import tempfile
 from pathlib import Path
 
 import pytest
+
+
+def installed(bins: dict[str, str], real=shutil.which) -> callable:
+    """A ``shutil.which`` for monkeypatch: ``bins`` (name → its bin file) answers for those names and the machine
+    answers for everything else. The other way round — saying what's *absent* — would have to name every binary
+    the host has, which is why the autouse fixture below adds rather than subtracts."""
+    def which(cmd, path=None, **kw):
+        return bins.get(cmd) or (real(cmd, path=path, **kw) if path is not None else real(cmd, **kw))
+    return which
 
 
 def unix_sockets_ok() -> bool:
@@ -58,6 +68,28 @@ def _no_real_board_state(tmp_path, monkeypatch):
     # and P's pool panel: the real ~/.local/state file once said "on" (Rick opened the panel live) and every board
     # test then started with the pool panel up, pushing g's panel off the key bar; the P tests wrote to it too
     monkeypatch.setattr(tui, "POOL_PANEL_FILE", tmp_path / "pool-panel")
+
+
+# what ctxswitch looks up on the machine to decide what it can start: every harness and the `ctx` wrapper an agent
+# hands its pane to. A test that wants one missing says so itself — put `installed` on the module that checks, the
+# way tests/test_install.py does, or put a bin dir of its own first on PATH.
+HARNESS_BINS = ("claude", "pi", "agy", "ctx")
+
+
+@pytest.fixture(autouse=True)
+def _every_harness_present(tmp_path, monkeypatch):
+    """n's picker and `ctx tmux new` ask the machine what's installed, so a clean container with none of them on PATH
+    answered "claude is not installed on this host" where the laptop opens a window, and n offered the shell alone.
+    Here they are always there: stub executables in the test's own dir, so the check sees a real file and a test that
+    runs one gets a shell script that exits 0 rather than a file that doesn't exist. A test wanting a real agent
+    puts its own bin dir first on PATH, which this doesn't shadow, or names `_ctx_bin` itself."""
+    bins = {}
+    for name in HARNESS_BINS:
+        p = tmp_path / name
+        p.write_text('#!/bin/sh\nexit 0    # present for the install checks; a test that runs it wants nothing\n')
+        p.chmod(0o755)
+        bins[name] = str(p)
+    monkeypatch.setattr(shutil, "which", installed(bins))
 
 
 @pytest.fixture

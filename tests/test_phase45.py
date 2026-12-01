@@ -378,6 +378,8 @@ def test_new_agent_names_the_window_after_the_profile(monkeypatch):
     monkeypatch.setattr(tmux, "viewer_pane", lambda ps: type("P", (), {"id": "%9"})())
     monkeypatch.setattr(tmux, "_agent_window", lambda sess, cwd, name, argv: seen.update(name=name, argv=argv) or "%10")
     monkeypatch.setattr(tmux, "_run", lambda *a, **k: "")
+    # it still asks the machine whether the harness is installed, so conftest says it is (_every_harness_present):
+    # a clean container has no claude on PATH and answered "claude is not installed on this host"
     profs = [ClaudeProfile(name="bedrock"), ClaudeProfile(name="max", config_dir="/tmp/cm")]
     assert tmux.new_agent("claude", "/", profile="max", profiles=profs, focus=False) == "new claude[max] in /"
     assert seen["name"].startswith("claude[max]:") and seen["argv"] == ["env", "CLAUDE_CONFIG_DIR=/tmp/cm", "claude"]
