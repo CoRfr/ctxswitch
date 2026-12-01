@@ -119,6 +119,54 @@ def test_misplace_under_a_table_is_not_the_switch(tmp_path):
         assert load(p).misplace is True, table
 
 
+@pytest.mark.parametrize("val,default,want",
+                         [("0", True, False), ("false", True, False), ("NO", True, False), ("Off", True, False),
+                          ("  off ", True, False), ("1", False, True), ("true", False, True),
+                          ("anything else", False, True), ("", True, True), ("", False, False),
+                          (None, True, True), (None, False, False)])
+def test_env_bool(monkeypatch, val, default, want):
+    """The helper itself: the off spellings case-blind, anything else on, empty or unset left at the default."""
+    from ctxswitch.common.config import _env_bool
+    if val is None:
+        monkeypatch.delenv("CTXSWITCH_X", raising=False)
+    else:
+        monkeypatch.setenv("CTXSWITCH_X", val)
+    assert _env_bool("CTXSWITCH_X", default) is want
+
+
+@pytest.mark.parametrize("val", ["0", "false", "FALSE", "no", "off", " Off "])
+def test_the_switch_reads_the_environment_off(monkeypatch, val):
+    """The hub container has no config file: CTXSWITCH_MISPLACE is the only way to turn the check off in there."""
+    from ctxswitch.common.config import Config
+    monkeypatch.setenv("CTXSWITCH_MISPLACE", val)
+    assert Config().misplace is False
+
+
+@pytest.mark.parametrize("val", [None, "", "1", "true", "anything else"])
+def test_the_switch_reads_the_environment_on(monkeypatch, val):
+    """Unset or empty keeps the default (on), and so does any other spelling: a typo fails open, the wrong way round
+    for a check that only ever asks a question."""
+    from ctxswitch.common.config import Config
+    if val is None:
+        monkeypatch.delenv("CTXSWITCH_MISPLACE", raising=False)
+    else:
+        monkeypatch.setenv("CTXSWITCH_MISPLACE", val)
+    assert Config().misplace is True
+
+
+def test_the_file_still_beats_the_environment(monkeypatch, tmp_path):
+    """The env only fills in a default: a config file that says `misplace = true` means on even where the container's
+    environment says 0, and one that says false still wins over an environment that says 1."""
+    from ctxswitch.common.config import load
+    p = tmp_path / "config.toml"
+    monkeypatch.setenv("CTXSWITCH_MISPLACE", "0")
+    p.write_text("misplace = true\n")
+    assert load(p).misplace is True
+    monkeypatch.setenv("CTXSWITCH_MISPLACE", "1")
+    p.write_text("misplace = false\n")
+    assert load(p).misplace is False
+
+
 @pytest.mark.parametrize("harness,ev", [("claude", {"session_id": "s1", "hook_event_name": "UserPromptSubmit",
                                                     "prompt": PROMPT}),
                                         ("agy", {"conversationId": "s1", "lastUserInput": PROMPT})])

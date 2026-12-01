@@ -14,6 +14,16 @@ from pathlib import Path
 AGY_ROOT = "~/.gemini/antigravity-cli/conversations"    # where Antigravity (agy) keeps one SQLite file per conversation
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    """A switch read from the environment, for a process with no config file: the hub container takes its whole
+    settings from env vars (see SeatConfig). "0"/"false"/"no"/"off" turn it off, unset or empty means the default,
+    anything else turns it on — a typo fails open, the wrong way round for a check that only asks a question."""
+    v = (os.environ.get(name) or "").strip().lower()
+    if not v:
+        return default
+    return v not in ("0", "false", "no", "off")
+
+
 def default_path() -> Path:
     env = os.environ.get("CTXSWITCH_CONFIG")
     if env:
@@ -175,7 +185,10 @@ class Config:
     # Each profile's config_dir adds <dir>/projects and <dir>/sessions to what the collector watches.
     claude_profiles: list[ClaudeProfile] = field(default_factory=lambda: [ClaudeProfile()])
     notify: bool = True                    # tmux pop-up for each new question / dialog (client/notify.py)
-    misplace: bool = True                  # the wrong-window check before a prompt reaches the agent (ctx-hook prompt-check)
+    # the wrong-window check before a prompt reaches the agent (ctx-hook prompt-check), and the hub's LLM check after
+    # it lands. Its default comes from the environment so the hub container, which has no config file, can say
+    # CTXSWITCH_MISPLACE=0; a top-level `misplace` in the file still wins (load() applies it after this default).
+    misplace: bool = field(default_factory=lambda: _env_bool("CTXSWITCH_MISPLACE", True))
     notify_idle: bool = False              # ... and each time an agent finishes its turn
     notify_style: str = "popup"            # "popup": a box over the panes until a key; "status": the status line, 8 s
     # [ssh] <host_id> = "<ssh destination>": how this machine reaches another host's sessions to resume them.

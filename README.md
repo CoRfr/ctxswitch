@@ -326,8 +326,9 @@ it. `t` moves the newest one: it sends Escape to the session that got it and tel
 undo nothing, then sends the prompt itself to the session it belongs to (a drift instead opens the directory prompt
 and starts a new session of the same harness with the prompt as its first). `o` keeps it there. Nothing is recorded
 for slash commands, ctxswitch's own delivery headers or prompts of fewer than four words. `misplace = false` in the
-config switches the whole check off — nothing is ever asked of the hub, and `ctx install` then removes its hook from
-Claude's settings instead of re-adding it.
+config switches both halves off — the hook never asks the hub, the hub's tracker never asks its seat whether a prompt
+fits, and `ctx install` then removes its hook from Claude's settings instead of re-adding it. The hub container has no
+config file of its own, so it takes the same switch as `CTXSWITCH_MISPLACE=0` in `deploy/.env`.
 
 When one is flagged, a yellow **`ctx: wrong window?`** box pops up over every pane — on the session you're looking at too, since that's where a wrong-window prompt always is — with the prompt, where it looks like it belongs (or that it drifts) and whether the agent already has it: `t` moves it there with no second question, `o` keeps it, `d` drops it (a mistake that goes nowhere), any other key leaves the `↯` for later. It comes with a short synthesized "eep!" (played through Windows when the board runs in WSL, else `afplay`/`paplay`/`aplay`); `popup_sound = ""` in the config silences it, and `popup_sound_when = "always"` plays it with every ctx pop-up, not
 only this one.
@@ -752,7 +753,7 @@ option. The ones you'll touch:
 | `[collector] metrics_every` | seconds between CPU/GPU samples this host posts to the hub (default `0` = sample nothing: `g`'s panel is opt-in per host; `2` is what the panel expects) |
 | `[ssh]` | client only: `<host_id> = "<ssh destination>"` for resuming another host's sessions. Unlisted hosts use the host id itself (an `~/.ssh/config` alias); `""` = not reachable from here (e.g. a laptop that blocks inbound) |
 | `notify`, `notify_idle` | client: tmux pop-ups for new questions and dialogs (default on; `n` toggles it), and for an agent finishing its turn (default off) |
-| `misplace` | client: the wrong-window check a prompt gets before the agent sees it (default on). `false` never asks the hub, and `ctx install` then removes its hook from Claude's settings instead of re-adding it (see Misplaced prompts) |
+| `misplace` | the wrong-window check: client-side before the agent sees the prompt, and the hub's LLM check on whether a prompt fits after it lands (default on). `false` never asks the hub or the seat, and `ctx install` then removes its hook from Claude's settings instead of re-adding it (see Misplaced prompts). With no config file — the hub container — the default comes from `CTXSWITCH_MISPLACE` (`0` in `deploy/.env`) |
 | `metrics_host` | client: the host `g`'s CPU/GPU panel shows when `G` hasn't picked any (default `""` = the host with the most GPUs) |
 | `notify_style` | client: `"popup"` (default), a box over the panes until you press a key; `"status"`, one line in the status bar for 8 s |
 | `[hub] recap`, `ledger`, `recap_days` | hub only: the tracker on/off, the ledger on/off, and how recent a session must be (defaults true, true, 7) |

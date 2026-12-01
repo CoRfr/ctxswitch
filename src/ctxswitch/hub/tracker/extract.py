@@ -37,8 +37,7 @@ TEXT_CHARS = 3000
 MAX_BAD = 3                                         # unparseable replies for one exchange before it is skipped
 ROW_CHARS = 200
 CAPS = {"instruction": 3, "decision": 3, "claim": 2, "ask": 3}  # per exchange; the prompt asks for fewer
-MISPLACE_CHECK = True                               # one more seat call per exchange: does this prompt fit here?
-MISPLACE_MIN_CONF = 0.7                             # ... and how sure it must be to flag the prompt
+MISPLACE_MIN_CONF = 0.7                             # the fit check: how sure the seat must be to flag the prompt
 MISPLACE_OTHERS = 12                                # other live sessions named to the model
 MISPLACE_REASON = 160                               # ... and how long its one-line reason may be
 MISPLACE_FRESH_S = 600                              # a prompt is fit-checked as it lands if it's this recent
@@ -194,8 +193,9 @@ def validate(out: dict[str, Any], turn: dict[str, Any], prev: dict[str, Any] | N
 
 class Extractor:
     def __init__(self, store: Store, seat: SeatConfig, notify: Callable[[], None] = lambda: None, days: int = 7,
-                 transport: httpx.AsyncBaseTransport | None = None):
+                 transport: httpx.AsyncBaseTransport | None = None, misplace: bool = True):
         self.store, self.seat, self.notify, self.days = store, seat, notify, days
+        self.misplace = misplace          # one more seat call per exchange: does this prompt fit here? (Config.misplace)
         self.transport = transport
         self._backoff_until = 0.0
         self._bad: dict[tuple[str, int], int] = {}
@@ -241,7 +241,7 @@ class Extractor:
         # the slow half of the misplaced-prompt check, after the exchange: did this prompt belong here at all? A turn
         # the hub matched to a message (via "ctx") arrived through ctxswitch, not by typing, so it is asked about by
         # whoever sent it, not here.
-        ask_fit = (MISPLACE_CHECK and turn.get("via") != "ctx" and not misplace.skip(turn.get("user_text") or "")
+        ask_fit = (self.misplace and turn.get("via") != "ctx" and not misplace.skip(turn.get("user_text") or "")
                    and not self.store.misplaced_seen(key, turn.get("user_text") or "")
                    and not self.store.fit_checked(key, turn.get("user_text") or ""))   # fit_fresh already asked
         if ask_fit:
@@ -301,7 +301,7 @@ class Extractor:
         """The fit check on a prompt as soon as it lands, while the agent is still on it — the board can only offer to
         stop it while it's running. The newest operator prompt of each live session, once each (a marker a
         session), ahead of the ledger: up to ``limit`` seat calls. Returns how many it made."""
-        if not MISPLACE_CHECK:
+        if not self.misplace:
             return 0
         n = 0
         for key, prompt in self.store.fresh_prompts(MISPLACE_FRESH_S):

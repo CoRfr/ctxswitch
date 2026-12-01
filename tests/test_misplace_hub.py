@@ -5,6 +5,9 @@ Host names are the neutral ones the repo uses (gpu-host / devbox / laptop); the 
 a session's work is named by, so these fixtures name work, not people.
 """
 import json
+import logging
+import sys
+from types import SimpleNamespace
 
 import httpx
 from starlette.testclient import TestClient
@@ -13,7 +16,6 @@ from ctxswitch.common.config import SeatConfig
 from ctxswitch.hub import misplace
 from ctxswitch.hub.api import Hub
 from ctxswitch.hub.store import Store
-from ctxswitch.hub.tracker import extract as X
 from ctxswitch.hub.tracker.extract import Extractor
 
 H = {"Authorization": "Bearer t"}
@@ -304,12 +306,12 @@ def _turn(idx=0, user="rename the recap pane header in the board", agent="Done, 
             "assistant_text": agent, "tally": {}, "asks": [], "events": [], "complete": True, "offset_end": idx * 10 + 5}
 
 
-def _tracker(tmp_path, seat, *turns, others=True, name="h.db"):
+def _tracker(tmp_path, seat, *turns, others=True, name="h.db", misplace=True):
     store = Store(tmp_path / name)
     _load(store, _sess(KEY, title="ctxswitch hub board", repo="ctxswitch"),
           *([_sess(OTHER, title="Zephyr DMP SDK plan", repo="zephyr-dmp-sdk")] if others else []))
     store.upsert_turns(KEY, list(turns) or [_turn()], None)
-    return store, Extractor(store, SeatConfig(), transport=httpx.MockTransport(seat.handler))
+    return store, Extractor(store, SeatConfig(), transport=httpx.MockTransport(seat.handler), misplace=misplace)
 
 
 async def test_the_tracker_flags_a_confident_other_with_its_target(tmp_path):
@@ -394,12 +396,62 @@ async def test_a_check_with_nothing_else_live_has_nothing_to_say(tmp_path):
     assert await ex.step(calls=3) == 1 and seat.n() == 0 and store.misplaced_for(KEY) == []
 
 
-async def test_the_llm_check_can_be_switched_off(tmp_path, monkeypatch):
-    assert X.MISPLACE_CHECK is True
-    monkeypatch.setattr(X, "MISPLACE_CHECK", False)
+async def test_the_llm_check_can_be_switched_off(tmp_path):
+    """`misplace = false` reaches the tracker as a constructor argument, not as a module flag it never had."""
     seat = Seat({"verdict": "other", "target_key": OTHER, "confidence": 0.9, "reason": "off it goes"})
-    store, ex = _tracker(tmp_path, seat)
+    store, ex = _tracker(tmp_path, seat, misplace=False)
     assert await ex.step(calls=3) == 1 and seat.n() == 0 and store.misplaced_for(KEY) == []
+
+
+async def test_the_tracker_on_by_default_still_flags(tmp_path):
+    """The same exchange with the switch left alone: one extraction, one fit check, one row."""
+    seat = Seat({"verdict": "other", "target_key": OTHER, "confidence": 0.9, "reason": "zephyr work, not this board"})
+    store, ex = _tracker(tmp_path, seat)
+    assert await ex.step(calls=3) == 1
+    assert seat.n("ledger") == 1 and seat.n() == 1
+    assert [(r["source"], r["verdict"]) for r in store.misplaced_for(KEY)] == [("llm", "other")]
+
+
+async def test_off_skips_the_check_as_prompts_land_too(tmp_path):
+    """fit_fresh, the check on a prompt while the agent is still on it, is the same switch: off asks nothing."""
+    seat = Seat({"verdict": "other", "target_key": OTHER, "confidence": 0.95, "reason": "elsewhere"})
+    store, ex = _tracker(tmp_path, seat, name="off-fresh.db", misplace=False)
+    store.upsert_turns(KEY, [], {**_fresh(user=MSG), "complete": False})   # in flight, as fit_fresh looks for
+    assert await ex.fit_fresh() == 0 and seat.n() == 0 and store.misplaced_for(KEY) == []
+
+
+# -- the switch as the hub sees it: config default, env, and the hub's own startup ---------------------------------
+
+def test_the_hub_extractor_gets_the_switch_from_the_config(tmp_path, monkeypatch):
+    """ctx-hub builds the tracker with Config.misplace: the container has no config file, so that's the only way
+    `misplace = false` means anything in there. And it says so on the log when it's off."""
+    from ctxswitch.hub import main as hub_main
+    from ctxswitch.hub.tracker import extract as ex_mod
+
+    seen, logged = [], []
+    monkeypatch.setattr(ex_mod, "Extractor", lambda *a, **k: seen.append(k) or SimpleNamespace(status={}))
+    monkeypatch.setattr(logging.getLogger("ctxswitch.hub"), "info",
+                        lambda msg, *a: logged.append(msg % a if a else msg))
+    monkeypatch.setattr(hub_main.uvicorn, "run", lambda *a, **k: None)
+    monkeypatch.setattr(hub_main, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(sys, "argv", ["ctx-hub"])
+    for off, want in ((False, False), (True, True)):
+        seen.clear()
+        logged.clear()
+        _hub_config(monkeypatch, tmp_path, misplace=off)
+        hub_main.main()
+        assert [s["misplace"] for s in seen] == [want], f"misplace={off}"
+        assert ("misplace: off (no wrong-window check)" in logged) is (not want), logged
+
+
+def _hub_config(monkeypatch, tmp_path, misplace):
+    """A config.toml for one ctx-hub run: the hub on this tmp dir, one seat, the switch as asked."""
+    p = tmp_path / "config.toml"
+    p.write_text(f'misplace = {"false" if not misplace else "true"}\n'
+                 f'[hub]\ndb_path = "{tmp_path / "hub.db"}"\nbind = "127.0.0.1"\nport = 0\n')
+    monkeypatch.setenv("CTXSWITCH_CONFIG", str(p))
+    monkeypatch.delenv("CTXSWITCH_MISPLACE", raising=False)
+    return p
 
 
 # -- tuned on real sessions (2026-11-11): two sessions run from the home folder, so no repo or branch to go by ----------

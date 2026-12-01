@@ -31,7 +31,12 @@ def main() -> None:
         from ctxswitch.hub.tracker.extract import Extractor
         from ctxswitch.hub.tracker.scheduler import run
         recapper = Recapper(hub.store, seat, notify=hub._notify, days=cfg.hub.recap_days)
-        extractor = Extractor(hub.store, seat, notify=hub._notify, days=cfg.hub.recap_days) if cfg.hub.ledger else None
+        # misplace: the same switch the hook reads, now for the hub's own after-the-fact check. The container has no
+        # config file to say it in, so Config's default reads CTXSWITCH_MISPLACE (see deploy/compose.yml).
+        extractor = Extractor(hub.store, seat, notify=hub._notify, days=cfg.hub.recap_days,
+                              misplace=cfg.misplace) if cfg.hub.ledger else None
+        if not cfg.misplace:
+            logging.getLogger("ctxswitch.hub").info("misplace: off (no wrong-window check)")
         hub.recap_status = recapper.status
         hub.ledger_status = extractor.status if extractor else None
         hub.background.append(lambda: run(recapper, extractor, recapper.interval))
