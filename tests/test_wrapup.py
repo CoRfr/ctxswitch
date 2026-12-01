@@ -2,6 +2,7 @@
 the CLI and the board."""
 from types import SimpleNamespace
 
+import json
 from starlette.testclient import TestClient
 from test_phase45 import _session
 
@@ -423,17 +424,37 @@ def test_k_asks_then_ends_the_agent_or_says_why_it_cant(monkeypatch):
     assert seen[0][1].startswith("k ends sessions in ctx's tmux")
 
 
-def test_Q_and_M_confirm_with_one_key_too(monkeypatch):
+def test_Q_takes_its_own_one_key_choice_and_M_still_a_y_n(monkeypatch):
+    """Q's screen answers n / p / Esc instead of the y/n it used to be; M is still the one-key confirm. The whole Q
+    path runs here — the screen, its answer, the record, the kill — over a board with no hub and nothing drawn."""
     killed, sent, seen = [], [], []
     monkeypatch.setattr(tui.tmux, "in_tmux", lambda: True)
     monkeypatch.setattr(tui.tmux, "panes", list)
     monkeypatch.setattr(tui.tmux, "agent_panes", lambda ps: [SimpleNamespace(key="a"), SimpleNamespace(key="b")])
     monkeypatch.setattr(tui.tmux, "my_session", lambda ps: "ctx")
     monkeypatch.setattr(tui.tmux, "kill_all", lambda: killed.append(1))
-    b = SimpleNamespace(sessions=[], confirm=lambda prompt, yes: seen.append((prompt, yes)))
+
+    class Board(tui.CtxApp):
+        def __init__(self):                             # no cfg, no hub: only action_kill_all runs on this one
+            self.sessions = []
+
+        def notify(self, *a, **k):
+            pass
+
+        def push_screen(self, screen, cb):
+            seen.append((screen, cb))
+
+        def _live_here(self):                           # nothing the board can see is live in this tmux
+            return []
+
+    b = Board()
     tui.CtxApp.action_kill_all(b)
-    assert seen[-1][0] == "end tmux session 'ctx' and all 2 agents?" and killed == []
-    seen[-1][1](); assert killed == [1]
+    screen, answer = seen[-1]
+    assert isinstance(screen, tui.QuitScreen) and killed == []
+    assert "[n] now" in screen.body().plain and "[p] park" in screen.body().plain
+    answer("now")
+    assert killed == [1]                                                  # the answer quit, once
+    assert json.loads(tui.LAST_QUIT_FILE.read_text())["sessions"] == []   # nothing live: an empty record
     s = {"key": LAP, "harness": "claude"}
     b = SimpleNamespace(confirm=lambda prompt, yes: seen.append((prompt, yes)), send_message=lambda k, body: sent.append((k, body)),
                         _selected_session=lambda: s, notify=lambda *a, **k: None)

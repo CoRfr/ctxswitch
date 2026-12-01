@@ -69,6 +69,13 @@ SLOTS = 9                                          # Alt+1…9 open the session 
 METRICS_FILE = Path.home() / ".local/state/ctxswitch/metrics-panel"   # whether g's panel starts shown, and which hosts
 POOL_PANEL_FILE = Path.home() / ".local/state/ctxswitch/pool-panel"   # whether P's local-pool panel starts shown
 LIST_FILE = Path.home() / ".local/state/ctxswitch/list-rows"          # the session list's tallest it may be, in lines
+LAST_QUIT_FILE = Path.home() / ".local/state/ctxswitch/last-quit.json"   # Q: what it ended, once offered back
+LAST_QUIT_DONE = "last-quit.done.json"        # LAST_QUIT_FILE's name once the offer was taken or refused
+PARK_MESSAGE = ('ctxswitch is shutting down. Finish the step you are on or stop at a safe point, commit or save your '
+                'work in progress, then reply with one line starting "PARKED:" saying where you stopped and what is '
+                'next. Do not start anything new.')
+PARK_POLL_S = 3                              # seconds between ParkScreen's looks at what the agents have said
+PARK_ASK_S = 120                             # seconds it waits before asking whether to quit anyway
 METRICS_EVERY = 2                          # seconds between panel fetches (each host's collector samples just as fast)
 LOOK_REFRESH_S = 60                        # seconds a session may stay looked-at before its viewed mark is reposted
 
@@ -321,6 +328,60 @@ def _save_list_rows(n: int | None) -> None:
         pass
 
 
+def _secs_words(n: float) -> str:
+    """Seconds in the words the board's ages use: 120 is "2m", 45 is "45s" — the park screen asks in seconds and
+    shouldn't have to say them differently from every other age on the board."""
+    return fmt.age((datetime.now(timezone.utc) - timedelta(seconds=int(n))).isoformat().replace("+00:00", "Z"))
+
+
+def _quit_paths() -> tuple[Path, Path]:
+    """(LAST_QUIT_FILE, its name once the offer was used) — asked of LAST_QUIT_FILE each time, so a test that moves
+    the file moves the offer with it."""
+    return LAST_QUIT_FILE, LAST_QUIT_FILE.with_name(LAST_QUIT_DONE)
+
+
+def _record_quit_set(sessions: list[dict], mode: str) -> None:
+    """What Q is about to end, written just before the tmux session is killed, so the next cold board can offer those
+    very sessions back: every one live in this tmux then — busy, waiting or idle — and nothing ended or elsewhere.
+    Written beside the file and moved onto it, so a board that reads it mid-quit never sees half a list."""
+    body = {"v": 1, "at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), "mode": mode,
+            "sessions": [{"key": s["key"], "harness": s.get("harness") or "", "host_id": s.get("host_id") or "",
+                          "cwd": s.get("cwd") or "", "state": fmt.session_state(s)} for s in sessions]}
+    f, _ = _quit_paths()
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps(body) + "\n")
+        tmp.replace(f)
+    except OSError:
+        pass                                        # a quit never waits on its record: the offer is simply not there
+
+
+def _last_quit_set(now: datetime | None = None) -> tuple[list[dict], str | None] | None:
+    """The quit a previous board recorded, as (its sessions, how long ago in ``fmt.age`` words), or None when there is
+    no such file, or one this code never wrote. A used offer sits under the ``.done`` name instead, which reads as no
+    file: the same quit is never offered twice, and a quit recorded after that is offered on its own."""
+    f, _ = _quit_paths()
+    try:
+        raw = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return None
+    if raw.get("v") != 1 or not isinstance(raw.get("sessions"), list):
+        return None                                 # a file we don't know: not ours to guess at
+    return [x for x in raw["sessions"] if isinstance(x, dict) and x.get("key")], fmt.age(raw.get("at"), now)
+
+
+def _quit_set_done() -> None:
+    """The offer has been answered — resumed from, or refused by unmarking everything and pressing Esc: the file goes
+    to its ``.done`` name, so the next cold board doesn't offer the same quit again. A file that isn't there (a board
+    that already used it) is left alone."""
+    f, done = _quit_paths()
+    try:
+        f.replace(done)
+    except OSError:
+        pass
+
+
 def split_profile(value: str, names: list[str]) -> tuple[str | None, str]:
     """``"max: ~/repos/x"`` -> ("max", "~/repos/x") when ``max`` is a profile name; else (None, value). A bare
     profile name (no directory) keeps the directory empty, which new_agent turns into ``~``."""
@@ -381,7 +442,9 @@ HELP_KEYS = [
                   "picks it up within a second (Esc, D or q closes it)"),
     (("question_mark",), "?", "this help (Esc, ? or q closes it)"),
     (("q",), "q", "detach: leave tmux, everything keeps running; `ctx tmux` brings it back"),
-    (("Q",), "Q", "quit all: end the tmux session and every agent in it, after a y"),
+    (("Q",), "Q", "quit: [n] end the tmux session and every agent in it · [p] park — ask the working ones to "
+     "checkpoint, then quit, a screen showing each one · Esc cancel. Either way the next cold Start screen offers "
+     "those sessions back"),
 ]
 HELP_TIPS = [
     ("Where things are", ("The header: how many sessions are live, how many wait on you, and what today has cost. The "
@@ -390,7 +453,9 @@ HELP_TIPS = [
      "(recap, what you told it, its questions and answers, messages, what it cost, the last exchange).")),
     ("Starting cold", ("`ctx tmux` with nothing live opens the Start screen (s) by itself: a digit starts that "
      "profile in a window, and the ended sessions it can bring back are listed under it, newest first. Space marks "
-     "several of them and Enter resumes every one, each in its own window.")),
+     "several of them and Enter resumes every one, each in its own window. Quit with Q (now, or park the working "
+     "ones first) records what it ended, so that screen opens with your last session's rows on top, already marked "
+     "— Enter brings them all back, and the offer is only made once.")),
     ("Pool jobs", ("A session started with `saint-agent` records its job id, the session that launched it, its brief, "
      "how it ended and the tokens it used. The board nests it under that session with an estimate of what it cost to "
      "run here; `$` lists the jobs of the last 30 days with what they would have cost in the cloud.")),
@@ -619,6 +684,184 @@ class Confirm(ModalScreen):
         self.dismiss(False)
 
 
+class QuitScreen(ModalScreen):
+    """Q: how to quit. One key — n ends every agent at once, p asks the working ones to checkpoint first, anything
+    else (Esc included) cancels. With nothing working there is nothing to park, so p is n and says so. Dismisses
+    "now", "park" or None."""
+    DEFAULT_CSS = """
+    QuitScreen { align: center bottom; background: $background 30%; }
+    QuitScreen > Static { width: 100%; height: auto; border: round $warning; padding: 0 1; background: $surface; }
+    """
+
+    def __init__(self, agents: int, busy: int):
+        super().__init__()
+        self.agents = agents
+        self.busy = busy
+
+    def compose(self) -> ComposeResult:
+        yield Static(self.body())
+
+    def body(self) -> Text:
+        t = Text(f"quit {self.agents} agent(s)?  ", style="bold")
+        t.append("[n] now — end every agent at once\n")
+        who = "nothing is working, so this is the same as [n]" if not self.busy else \
+              f"the {self.busy} working {'one' if self.busy == 1 else 'ones'} to checkpoint"
+        t.append(f"[p] park — ask {who}, then quit\n")
+        t.append("Esc cancel", style="dim")
+        return t
+
+    def on_key(self, ev) -> None:
+        ev.stop(); ev.prevent_default()
+        self.answer("now" if ev.key == "n" else "park" if ev.key == "p" else None)
+
+    def answer(self, mode: str | None) -> None:
+        """The mode one of its keys picked, or None for a key that means cancel."""
+        self.dismiss(mode)
+
+    def cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ParkScreen(ModalScreen):
+    """p's wait: one line a session being parked, and `parked K/N` over them. Every PARK_POLL_S it reads each
+    session's messages off the hub (off the UI thread, as the refresh worker does) and calls it parked when its reply
+    to the park message starts "PARKED" or when the message got through and the session has gone idle. Once every one
+    is parked it quits; while any still isn't, PARK_ASK_S after the wait began — and PARK_ASK_S after any answer of
+    `w` — it puts its own question in the same screen: q quits anyway, w waits another PARK_ASK_S. Esc quits the
+    quit: the board stays, and the messages already sent stay sent, since the agents have them either way."""
+    DEFAULT_CSS = """
+    ParkScreen { align: center bottom; background: $background 30%; }
+    ParkScreen > Static { width: 100%; height: auto; border: round $warning; padding: 0 1; background: $surface; }
+    """
+
+    def __init__(self, items: list[dict]):
+        """items: one per session messaged — {"key", "title", "mid", "failed"}; a send that raised has no mid and
+        starts as failed, since there is no message out there to wait on."""
+        super().__init__()
+        self.items = items
+        self.states: dict[str, str] = {it["key"]: f"failed: {it['failed']}" if it.get("failed") else "parking…"
+                                       for it in items}
+        self.next_ask: float | None = None          # when the ask goes up: armed by the first look, by `w` after one
+        self.asked = False                          # the ask is showing
+        self.busy = False                           # a fetch in flight: the timer waits on it instead of stacking one
+        self.done = False                           # answered once: what stops a quit being started twice
+        self.quitting = False                       # parked or given up on: the screen is closing over it
+
+    def compose(self) -> ComposeResult:
+        yield Static(self.body(), id="park_text")
+
+    def on_mount(self) -> None:
+        self.timer = self.set_interval(PARK_POLL_S, self.check)
+
+    def on_unmount(self) -> None:
+        try:
+            self.timer.stop()
+        except Exception:                           # noqa: BLE001 - a screen that never mounted has no timer to stop
+            pass
+
+    def parked_n(self) -> int:
+        """How many are parked, by their rows: a failed one never is, whatever else its line says."""
+        return sum(1 for v in self.states.values() if v.startswith(("parked", "idle")))
+
+    def open_n(self) -> int:
+        """Rows not parked — waiting on an answer or failed to send at all, which is what the 2 m ask counts and
+        names. A failed one counts: it isn't parked, and the operator is the one who decides to go anyway."""
+        return len(self.items) - self.parked_n()
+
+    def _now(self) -> float:
+        """The wait's clock. Its own method so a test can move it instead of sitting out PARK_ASK_S."""
+        return time.monotonic()
+
+    def check(self) -> None:
+        """One look at what the agents have said, from the timer or from a test."""
+        if self.done or self.busy:
+            return
+        self.busy = True
+        self._fetch()
+
+    @work(exclusive=True, thread=True)
+    def _fetch(self) -> None:
+        detail = {}
+        for it in self.items:
+            if not self.states[it["key"]].startswith("parking"):
+                continue                            # settled ones are never asked about again
+            try:
+                detail[it["key"]] = self.app.client.session(it["key"])
+            except Exception:                       # noqa: BLE001 - a hub that won't answer: still parking
+                continue
+        self.app.call_from_thread(self.apply_detail, detail)
+
+    def apply_detail(self, detail: dict) -> None:
+        """What one look found, on the UI thread. A row is settled when its park message drew a reply starting
+        "PARKED", or drew no reply but got delivered and the session has gone quiet since. A message that failed
+        never counts as parked, whatever the session is doing: nothing reached it."""
+        self.busy = False
+        for it in self.items:
+            key, s = it["key"], detail.get(it["key"])
+            if s is None or not self.states[key].startswith("parking"):
+                continue                            # settled ones aren't re-decided
+            for m in s.get("messages") or []:
+                if m.get("id") != it.get("mid"):
+                    continue
+                if m["status"] == "failed":
+                    self.states[key] = f"failed: {m.get('error') or '?'}"
+                elif m["status"] == "replied" and (m.get("reply") or "").lstrip().lower().startswith("parked"):
+                    said = (m["reply"].split(":", 1)[1] if ":" in m["reply"] else m["reply"][len("parked"):]).strip()
+                    self.states[key] = f"parked: {fmt.one_line(said, 60)}"
+                elif m["status"] in ("delivered", "replied") and fmt.session_state(s) == "idle":
+                    self.states[key] = "idle (parked)"
+                break
+        if self.quitting:
+            return                                  # the answer is already given; the rows just refresh
+        if self.items and self.parked_n() == len(self.items):
+            self.answer("all")
+            return
+        if not self.asked and self.open_n():        # a question up is answered by its keys, not by the clock
+            now = self._now()
+            if self.next_ask is None:
+                self.next_ask = now + PARK_ASK_S    # the wait starts here, with the first look
+            elif now >= self.next_ask:
+                self.asked = True                   # N still not parked after PARK_ASK_S: ask in the screen
+        self.redraw()
+
+    def body(self) -> Text:
+        t = Text(f"parked {self.parked_n()}/{len(self.items)}", style="bold")
+        for it in self.items:
+            st = self.states[it["key"]]
+            t.append(f"\n{fmt.one_line(it['title'], 40)}\n", style="bold")
+            t.append("  " + st, style="red" if st.startswith("failed") else "dim" if st == "parking…" else "green")
+        if self.asked:                              # PARK_ASK_S of waiting, and some of them still aren't parked
+            still = self.open_n()
+            t.append(f"\n{still} still working after {_secs_words(PARK_ASK_S)}: [q] quit anyway · "
+                     f"[w] keep waiting (asks again in {_secs_words(PARK_ASK_S)})", style="bold")
+        t.append("\nEsc cancels the quit — the messages already sent stay sent", style="dim")
+        return t
+
+    def redraw(self) -> None:
+        try:
+            self.query_one("#park_text", Static).update(self.body())
+        except Exception:                           # noqa: BLE001 - closed mid-poll
+            pass
+
+    def on_key(self, ev) -> None:
+        ev.stop(); ev.prevent_default()
+        if ev.key in ("q", "w", "escape"):
+            self.answer({"q": "force", "w": "wait", "escape": None}[ev.key])
+
+    def answer(self, how: str) -> None:
+        """The screen's answer, from its own keys: "all" (every one parked), "force" (quit anyway) or None
+        (cancelled, the board stays). "wait" only re-arms the ask and keeps the screen up."""
+        if how == "wait":
+            if not self.done:
+                self.asked, self.next_ask = False, self._now() + PARK_ASK_S   # the same question, PARK_ASK_S on
+                self.redraw()
+            return
+        if self.done:
+            return
+        self.done, self.quitting = True, how is not None    # cancelled: the screen just goes
+        self.dismiss(how)
+
+
 class Picker(ModalScreen):
     """n: which agent to start. One key: the option's number; Esc cancels. Dismisses (harness, profile) or None."""
     DEFAULT_CSS = """
@@ -834,7 +1077,8 @@ class StartScreen(Screen):
     """
 
     def __init__(self, options: list[tuple[str, str, str | None]], recents: list[dict], reach: dict[str, str],
-                 now: datetime | None = None, hosts: list[str] | None = None):
+                 now: datetime | None = None, hosts: list[str] | None = None, last_quit: tuple[list[dict], str | None]
+                 | None = None):
         super().__init__()
         self.options = options                          # (label, harness, profile), as n's picker has them
         self.recents = recents                          # ended sessions, newest activity first
@@ -844,6 +1088,16 @@ class StartScreen(Screen):
         self.cursor = 0
         self.marked: set[str] = set()
         self.host_i = 0                                 # which of those a digit starts on
+        # Q's record, as _last_quit_set answers it: the sessions the last quit ended, and how long ago. Only the ones
+        # that are now ended and resumable are here to offer, and they lead the list, all marked — the screen opens
+        # with your last work picked out, and Enter brings it back. What the file names that isn't on the list (gone,
+        # or live again) is skipped, and so is the file itself: nothing is deleted when none of it can be reopened.
+        self.quit_keys = {x["key"] for x in (last_quit[0] if last_quit else [])}
+        self.quit_at = last_quit[1] if last_quit else None
+        self.offered = [s for s in recents if s.get("key") in self.quit_keys]
+        if self.offered:
+            self.recents = self.offered + [s for s in recents if s.get("key") not in self.quit_keys]
+            self.marked |= {s["key"] for s in self.offered}
 
     @property
     def host(self) -> str | None:
@@ -878,6 +1132,9 @@ class StartScreen(Screen):
             o.append(f"{n} ", style="bold").append(label)
         t.append(o)
         t.append("\n")
+        if self.offered:                                  # Q's record, and all of it is here to be reopened
+            t.append(f"reopen your last {len(self.offered)} session{'s' if len(self.offered) != 1 else ''}"
+                     f" (quit {self.quit_at or '?'} ago) — Enter resumes the marked ones\n", style="bold cyan")
         t.append(f"RECENT ({len(self.recents)})\n" if self.recents else "RECENT — nothing ended to resume\n", style="bold")
         width = max(20, (self.size.width or 60) - 8)    # the pane's columns, less the "> " and the "[x] " mark
         for i, s in enumerate(self.recents):
@@ -905,10 +1162,10 @@ class StartScreen(Screen):
             self.toggle_mark(); return
         elif ev.key == "enter":
             if not self.accept():
-                self.dismiss(None)                    # nothing to resume: the key still closes the screen
+                self.refuse()                         # nothing to resume: the key still closes the screen
             return
         elif ev.key in ("escape", "q", "s"):
-            self.dismiss(None)
+            self.refuse()                           # Esc on an offer you didn't mark is a no to it, once
             return
         elif ev.key == "h" and len(self.hosts) > 1:
             self.host_i = (self.host_i + 1) % len(self.hosts)            # this host, then each one ssh reaches
@@ -942,8 +1199,19 @@ class StartScreen(Screen):
                ([self.recents[self.cursor]["key"]] if self.recents else [])
         if not keys:
             return False
+        if any(k in self.quit_keys for k in keys):        # Enter took the offer: it is said once
+            _quit_set_done()
         self.dismiss(("resume", keys))
         return True
+
+    def refuse(self) -> None:
+        """The screen closing on an offer that isn't wanted: with nothing marked, that's a no to it, and the record
+        retires to its ``.done`` name. Closing it with rows still marked leaves the offer for the next cold board,
+        since the cursor may simply have been somewhere else when Esc landed. Nothing is retired when the file
+        offered nothing at all: there was no offer to refuse."""
+        if self.offered and not self.marked:
+            _quit_set_done()
+        self.dismiss(None)
 
     def choose(self, n: int) -> bool:
         """Profile option n, as its digit key does — the numbered ones only, never a recent row. False when there is
@@ -958,10 +1226,10 @@ class StartScreen(Screen):
         return True
 
     def cancel(self) -> None:
-        self.dismiss(None)
+        self.refuse()
 
     def action_close(self) -> None:
-        self.dismiss(None)
+        self.refuse()
 
 
 class CtxApp(App):
@@ -2112,13 +2380,15 @@ class CtxApp(App):
         self._show_input(f"new:{harness}:{profile or ''}", f"directory for the new {what} session, enter to start{hint}", default)
 
     def action_start(self) -> None:
-        """s: the Start screen — a key per profile to start new, and the ended sessions to resume."""
+        """s: the Start screen — a key per profile to start new, and the ended sessions to resume, with the ones the
+        last quit ended offered first (Q wrote that file; the screen marks them and takes it off the offer list)."""
         if not tmux.in_tmux():
             self.notify("starting sessions needs the tmux manager (ctx tmux)", severity="warning"); return
         options = [*new_session_options(self.cfg), ("shell", "shell", None)]
         here = _here(self)
         self.push_screen(StartScreen(options, fmt.recent_sessions(self.sessions, self.reach), self.reach,
-                                     hosts=([here] if here else []) + self._remote_hosts()), self._started)
+                                     hosts=([here] if here else []) + self._remote_hosts(),
+                                     last_quit=_last_quit_set()), self._started)
 
     def _started(self, result: tuple | None) -> None:
         if not result:
@@ -2497,14 +2767,66 @@ class CtxApp(App):
         self.exit()
 
     def action_kill_all(self) -> None:
+        """Q: quit — [n] every agent at once, or [p] ask the working ones to checkpoint first. Outside tmux there is
+        nothing here to end, so the board simply exits, as it always did."""
         if not tmux.in_tmux():
             self.exit(); return
         ps = tmux.panes()
         agents = tmux.agent_panes(ps)
         keys = {p.key for p in agents}
         busy = sum(1 for x in self.sessions if x["key"] in keys and x.get("live_status") == "busy")
-        self.confirm(f"end tmux session '{tmux.my_session(ps)}' and all {len(agents)} agents" + (f" ({busy} busy)" if busy else "") + "?",
-                     tmux.kill_all)
+        self.push_screen(QuitScreen(len(agents), busy), self._quit_chosen)
+
+    def _quit_chosen(self, mode: str | None) -> None:
+        """What Q's screen answered: now, park, or nothing."""
+        if mode is None:
+            self.notify("cancelled", timeout=3); return
+        live = self._live_here()
+        if mode == "now":
+            self._quit_now(live, "now"); return
+        busy = [s for s in live if s.get("live_status") == "busy"]
+        if not busy:                                # nothing working: park is now, and the screen said so
+            self._quit_now(live, "park"); return
+        self.park_busy(busy)
+
+    @work(exclusive=True, group="park", thread=True)
+    def park_busy(self, busy: list[dict]) -> None:
+        """p: one park message to each working agent — to nothing else, since an idle one has nothing going on to
+        stop and a waiting one is stopped already, on its question. A message that won't send is shown as failed and
+        never counts as parked, so the screen asks before quitting rather than waiting on it forever."""
+        items = []
+        for s in busy:
+            it = {"key": s["key"], "title": fmt.display_title(s) or fmt.short_key(s), "mid": None}
+            try:
+                it["mid"] = self.client.send(s["key"], PARK_MESSAGE, self.this_host)
+            except Exception as e:                  # noqa: BLE001 - a session the hub won't take a message from
+                it["failed"] = str(e)
+            items.append(it)
+        screen = ParkScreen(items)
+        self.call_from_thread(self.push_screen, screen, self._park_done)
+        if any(it.get("failed") for it in items):
+            self.call_from_thread(self.notify, "a park message didn't send; it won't be waited on",
+                                  severity="warning", timeout=6)
+
+    def _park_done(self, how: str | None) -> None:
+        """What the park screen answered: quit (every one parked, or given up on them), or nothing — the board stays,
+        and any park messages already sent stay sent, since the agents have them whatever this screen did."""
+        if how in ("all", "force"):
+            self._quit_now(self._live_here(), "park")
+        elif how is None:
+            self.notify("quit cancelled; any park messages already sent stay sent", timeout=8)
+
+    def _quit_now(self, sessions: list[dict], mode: str) -> None:
+        """The quit itself: the record first, so the next board has the offer even if the kill below doesn't come
+        off, then the tmux session ends."""
+        _record_quit_set(sessions, mode)
+        tmux.kill_all()
+
+    def _live_here(self) -> list[dict]:
+        """Every session live in this tmux right now — busy, waiting or idle, in the board's own order: what a quit
+        is about to end, and so what it records for the next board."""
+        keys = {p.key for p in tmux.agent_panes(tmux.panes())}
+        return [s for s in self.sessions if s["key"] in keys and fmt.session_state(s) in ("busy", "waiting", "idle")]
 
     def confirm(self, prompt: str, yes) -> None:
         """One key: y runs ``yes``, anything else cancels."""

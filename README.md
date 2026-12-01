@@ -372,9 +372,19 @@ only this one.
 | `?` | help, filling the board's pane: every key, every glyph in words, and how messages, answers, agents and restarts work. ↑↓ PgUp PgDn scroll; Esc (or `?`, `q`) closes. Hovering the mouse over a row, or the header, says it in words |
 | `q` | detach: close your terminal, keep everything running (the board too: `ctx tmux` brings it all back as it was; `ctx tmux --restart` restarts the board on new code) |
 | `k` | end the selected session's agent, after a `y` (the transcript stays: Enter resumes it). One on another host is ended there, in its own tmux |
-| `Q` | quit all: end the tmux session and every agent in it, after a y |
+| `Q` | quit: `n` ends the tmux session and every agent in it at once, `p` parks the working ones first (see Quitting). `Esc` cancels |
 
 A confirm takes one key: `y` does it at once, any other key (Esc included) cancels.
+
+**Quitting** (`Q`) asks which way: `n` ends the tmux session and every agent in it at once, and `p` first sends each
+*working* one a message asking it to finish the step it's on, save what it has, and reply with a line starting
+`PARKED:` saying where it stopped. Parked ones show on one screen as `parked …`, `idle (parked)` or `failed: …`, and
+when they're all in, the tmux session ends. If some aren't after two minutes it asks in that same screen: `q` quits
+anyway, `w` waits another two, and `Esc` calls the whole thing off (the park messages already sent stay sent — the
+agents have them either way). Either way the quit writes down what it ended, to
+`~/.local/state/ctxswitch/last-quit.json`, and the next cold Start screen opens with those sessions on top, already
+marked, under `reopen your last N sessions (quit 2h ago)` — `Enter` brings them all back, and the offer is only made
+once. Nothing live in this tmux, and `p` is just `n`. Outside tmux `Q` closes the board, as it always did.
 
 The key bar at the bottom wraps onto as many lines as the pane needs, so every key shows.
 
