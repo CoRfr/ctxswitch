@@ -397,7 +397,8 @@ async def test_a_check_with_nothing_else_live_has_nothing_to_say(tmp_path):
 
 
 async def test_the_llm_check_can_be_switched_off(tmp_path):
-    """`misplace = false` reaches the tracker as a constructor argument, not as a module flag it never had."""
+    """`misplace = false` reaches the tracker as a constructor argument, off the config, not as a module constant
+    only a test could move. The exchange is still read and extracted: the fit check is the half that goes quiet."""
     seat = Seat({"verdict": "other", "target_key": OTHER, "confidence": 0.9, "reason": "off it goes"})
     store, ex = _tracker(tmp_path, seat, misplace=False)
     assert await ex.step(calls=3) == 1 and seat.n() == 0 and store.misplaced_for(KEY) == []

@@ -195,7 +195,7 @@ class Extractor:
     def __init__(self, store: Store, seat: SeatConfig, notify: Callable[[], None] = lambda: None, days: int = 7,
                  transport: httpx.AsyncBaseTransport | None = None, misplace: bool = True):
         self.store, self.seat, self.notify, self.days = store, seat, notify, days
-        self.misplace = misplace          # one more seat call per exchange: does this prompt fit here? (Config.misplace)
+        self.misplace = misplace          # one more seat call per exchange: does this prompt fit here? (Config)
         self.transport = transport
         self._backoff_until = 0.0
         self._bad: dict[tuple[str, int], int] = {}
