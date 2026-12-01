@@ -80,7 +80,7 @@ def _board(monkeypatch, rows, reports=None) -> tui.CtxApp:
 
 
 def _rows_of(t) -> list[tuple[str, str, str]]:
-    return [(t.get_row_at(i)[0].plain, t.get_row_at(i)[3].plain, t.coordinate_to_cell_key((i, 0)).row_key.value)
+    return [(t.get_row_at(i)[0].plain, t.get_row_at(i)[4].plain, t.coordinate_to_cell_key((i, 0)).row_key.value)
             for i in range(t.row_count)]
 
 
@@ -414,7 +414,7 @@ async def test_a_nested_job_row_has_no_waiting_line_or_marks(tmp_path, monkeypat
     async with app.run_test(size=(70, 30)) as pilot:
         await pilot.pause(1)
         t = app.query_one("#table")
-        rows = [t.get_row_at(i)[3].plain for i in range(t.row_count)]
+        rows = [t.get_row_at(i)[4].plain for i in range(t.row_count)]
         assert rows[0].startswith("▶") or "parent" in rows[0]
         kid = rows[1]
         assert "↳" in kid and "b.md · running" in kid and kid.endswith("~$0.02")

@@ -28,6 +28,7 @@ import asyncio
 import json
 import os
 import socket
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -66,6 +67,7 @@ METRICS_FILE = Path.home() / ".local/state/ctxswitch/metrics-panel"   # whether 
 POOL_PANEL_FILE = Path.home() / ".local/state/ctxswitch/pool-panel"   # whether P's local-pool panel starts shown
 LIST_FILE = Path.home() / ".local/state/ctxswitch/list-rows"          # the session list's tallest it may be, in lines
 METRICS_EVERY = 2                          # seconds between panel fetches (each host's collector samples just as fast)
+LOOK_REFRESH_S = 60                        # seconds a session may stay looked-at before its viewed mark is reposted
 
 
 def slot_key(n: int) -> str:
@@ -203,7 +205,9 @@ def legend_sections() -> list[tuple[str, list[tuple[str, str, str]]]]:
         ("ENTER (before the host)", [("▶", "bold", "it's on the left now")] +
          [(g, REACH_STYLE.get(r, ""), tmux.REACH_HELP[r]) for r, g in tmux.REACH_GLYPH.items() if r != "none"]),
         ("ROW", [("1", "dim", "its number: 1…9 selects it here, Alt+1…9 opens it from any pane of the ctx session"),
-                 ("3m", "dim", "time in this state (live), or since it was last active (ended)")] +
+                 ("3m", "dim", "time in this state (live), or since it was last active (ended)"),
+                 ("👁", "dim", ("on screen now: the seen column's \"now\" = the board has it up this second (the viewer "
+                                "pane, or a row of this window); an age, or –, = how long since you last looked"))] +
          [(h, "dim", f"{HARNESS_NAME.get(k, k)}, then its host ({h}·devbox)") for k, h in fmt.HARNESS.items()] +
          [("◐4m", "bold yellow", "a question has waited this long"), ("+2", "bold cyan", "exchanges since you last looked"),
           ("▾", "dim", "a workstream header (w): this repo + branch on any host; m messages the work"),
@@ -469,7 +473,7 @@ def help_text() -> str:
     return "\n".join(f"{title}\n" + "\n".join(f"  {k}  {w}" for k, _, w in rows) for title, rows in help_sections())
 
 
-def row_tip(s: dict, reach: str, on_left: bool, ssh: dict, now: datetime) -> str:
+def row_tip(s: dict, reach: str, on_left: bool, ssh: dict, now: datetime, looked: bool = False) -> str:
     """One row of the list in words, for its hover tooltip."""
     st = fmt.session_state(s)
     live = s.get("live_status") in LIVE
@@ -486,6 +490,9 @@ def row_tip(s: dict, reach: str, on_left: bool, ssh: dict, now: datetime) -> str
         lines.append(f"+{s['unseen']} exchange{'s' if s['unseen'] != 1 else ''} since you last looked")
     if misplaced_mark(s):
         lines.append(f"{fmt.MISPLACE_GLYPH} a prompt here may belong to another session: the detail says where (t, o)")
+    lines.append("👁 on screen now" if looked else
+                 f"👁 last looked at {fmt.age(s.get('last_viewed_at'), now)} ago" if s.get("last_viewed_at") else
+                 "👁 never opened")
     lines.append(f"{HARNESS_NAME.get(s.get('harness', ''), s.get('harness', ''))} on {s.get('host_id', '?')} · {fmt.repo_label(s)}")
     if s.get("continues"):
         lines.append(f"continues {s['continues']} (handoff)")
@@ -969,6 +976,8 @@ class CtxApp(App):
         self.change = -1
         self.visible_key: str | None = None          # session shown in the tmux viewer pane
         self.on_screen: set[str] = set()             # sessions in the tmux window being looked at (no pop-ups for them)
+        self._looked: set[str] = set()               # what the last refresh had on screen: what _track_looked diffs
+        self._looked_posted: dict[str, float] = {}   # key -> when its viewed was last posted (monotonic)
         self.reach: dict[str, str] = {}             # key -> tmux.REACH_GLYPH key (how Enter can open it)
         self.input_mode = "filter"                   # what the bottom Input is for: "filter" | "new:<harness>" | "msg:<key>" | …
         self.pending_reply: tuple[str, str] | None = None   # (session key, ask ref) the reply input answers
@@ -1015,7 +1024,7 @@ class CtxApp(App):
 
     def on_mount(self) -> None:
         t = self.query_one("#table", DataTable)
-        t.add_columns("#", " ", "age", "session")
+        t.add_columns("#", " ", "age", "seen", "session")
         self.title = "ctxswitch"
         self.query_one("#summary", Static).tooltip = SUMMARY_TIP
         self.join_tmux()
@@ -1068,7 +1077,34 @@ class CtxApp(App):
             self.visible_key = None
             self.on_screen = set()
             self.reach = {}
+        self._track_looked(({self.visible_key} if self.visible_key else set()) | self.on_screen, time.monotonic())
         self.call_from_thread(self.apply_data, data["sessions"], att, hosts, data["change"], spend, True, pools)
+
+    def _track_looked(self, looked: set[str], now: float) -> None:
+        """Keep last_viewed_at current for what the board is looking at: the viewer pane plus this window's tmux
+        rows. Posted on the way in, once more when you look away, and every LOOK_REFRESH_S while you stay — so a
+        session you leave open isn't "unseen" for hours. The board never depends on the hub for it."""
+        iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        by_key = {s["key"]: s for s in self.sessions}
+        for key in looked:
+            last = self._looked_posted.get(key)
+            if last is not None and now - last < LOOK_REFRESH_S:
+                continue                                # still looked at, and said so less than LOOK_REFRESH_S ago
+            try:
+                self.client.viewed(key, iso)
+            except Exception:                           # noqa: BLE001 - the board's own view never depends on it
+                continue
+            self._looked_posted[key] = now
+            s = by_key.get(key)                         # the row says "now" before the next fetch brings it
+            if s is not None:
+                s["last_viewed_at"] = iso
+        for key in self._looked - looked:               # the moment you stopped looking at it
+            try:
+                self.client.viewed(key, iso)
+            except Exception:                           # noqa: BLE001
+                continue
+            self._looked_posted.pop(key, None)
+        self._looked, self._looked_posted = set(looked), {k: v for k, v in self._looked_posted.items() if k in looked}
 
     def driven_from_here(self, have: list[dict]) -> list[dict]:
         """With the board on this host: the live sessions on other hosts that are run from here too — in that host's
@@ -1350,7 +1386,8 @@ class CtxApp(App):
         return out
 
     def _label_width(self) -> int:
-        return max(16, self.size.width - 17)          # number + glyph + age columns + paddings + scrollbar
+        # number + the glyph + the two time columns, each with its padding, and the 8-char title a row always keeps
+        return max(13, self.size.width - 22)
 
     def _nest(self, visible: list[dict]) -> tuple[list[dict], set[str]]:
         """The display order: each top-level session followed by the pool jobs it launched (by ``started_at``), and
@@ -1377,6 +1414,7 @@ class CtxApp(App):
         now = datetime.now(timezone.utc)
         prev = self.selected
         width = self._label_width()
+        looked = ({self.visible_key} if self.visible_key else set()) | self.on_screen   # what its seen column says "now"
         t.clear()
         visible = self._visible()
         rows = 0
@@ -1391,7 +1429,7 @@ class CtxApp(App):
                 head = Text(f"{fmt.one_line(fmt.workstream_label(ws), width - 8)} · {len(members)}", style="bold")
                 if len(hosts) > 1:
                     head.append(f" · {' '.join(hosts)}", style="dim")
-                t.add_row(Text(""), Text("▾", style="dim"), Text(""), head, key=f"ws:{ws}"); rows += 1
+                t.add_row(Text(""), Text("▾", style="dim"), Text(""), Text(""), head, key=f"ws:{ws}"); rows += 1
                 visible += members
         visible, nested = self._nest(visible)            # pool jobs sit under the session that launched them
         for s in visible:
@@ -1459,8 +1497,10 @@ class CtxApp(App):
             if not kid:
                 self.slots.append(s["key"])              # Alt+N is for real sessions, never a pool job
             n = len(self.slots)
+            seen = "now" if s["key"] in looked else fmt.age(s.get("last_viewed_at"), now) if s.get("last_viewed_at") else "–"
             t.add_row(Text(str(n) if n <= SLOTS and not kid else "", style="dim"), Text(fmt.state_glyph(s), style=style),
-                      Text(f"{fmt.age(when, now):>4} ", style="dim"), label, key=s["key"], height=2 if on else 1)
+                      Text(f"{fmt.age(when, now):>4} ", style="dim"), Text(f"{'' if kid else seen:>4} ", style="dim"),
+                      label, key=s["key"], height=2 if on else 1)
             rows += 1 if on else 0
             rows += 1
         t.styles.height = max(1, rows)                # grow with the list, up to the max-height cap
@@ -1602,7 +1642,9 @@ class CtxApp(App):
             t.append("\n")
         t.append(f"{st} {fmt.age(s.get('status_since') or s.get('last_activity'), now)}", style=STATE_STYLE.get(st, ""))
         t.append(f" · {s.get('turn_count')} exch · {fmt.age(s.get('started_at'), now)} old", style="dim")
-        if s.get("last_viewed_at"):
+        if s["key"] in ({self.visible_key} if self.visible_key else set()) | self.on_screen:
+            t.append(" · on screen now", style="dim")
+        elif s.get("last_viewed_at"):
             t.append(f" · seen {fmt.age(s['last_viewed_at'], now)}", style="dim")
         t.append("\n")
         reach = "pane" if s["key"] == self.visible_key else self.reach.get(s["key"])
@@ -2091,7 +2133,9 @@ class CtxApp(App):
         if key.startswith("ws:"):
             return f"▾ {fmt.workstream_label(key[3:])}: the sessions on this repo + branch, any host. m messages the work"
         s = next((x for x in self.sessions if x["key"] == key), None)
-        return row_tip(s, self.reach.get(key, ""), key == self.visible_key, self.cfg.ssh, datetime.now(timezone.utc)) if s else None
+        looked = key == self.visible_key or key in self.on_screen
+        return row_tip(s, self.reach.get(key, ""), key == self.visible_key, self.cfg.ssh, datetime.now(timezone.utc),
+                       looked=looked) if s else None
 
     def _selected_session(self) -> dict | None:
         return next((x for x in self.sessions if x["key"] == self.selected), None)

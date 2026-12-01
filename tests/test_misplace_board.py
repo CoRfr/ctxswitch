@@ -108,7 +108,7 @@ class _Frozen(datetime):
 
 
 def _rows_of(t) -> list[tuple[str, str, str]]:
-    return [(t.get_row_at(i)[0].plain, t.get_row_at(i)[3].plain, t.coordinate_to_cell_key((i, 0)).row_key.value)
+    return [(t.get_row_at(i)[0].plain, t.get_row_at(i)[4].plain, t.coordinate_to_cell_key((i, 0)).row_key.value)
             for i in range(t.row_count)]
 
 

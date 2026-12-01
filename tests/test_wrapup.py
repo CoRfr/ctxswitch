@@ -157,13 +157,18 @@ def test_a_rows_tooltip_says_it_in_words():
     assert tip[0] == "◐ waiting on you: a question, plan, permission prompt or dialog, 3m"
     assert tip[1] == "◐ [plain] waiting 4m: Ship it?"
     assert tip[2].startswith("◆ in ctx's tmux") and tip[3] == "+2 exchanges since you last looked"
-    assert tip[4].startswith("pi on devbox · proj")
+    assert tip[4] == "👁 never opened" and tip[5].startswith("pi on devbox · proj")
+    seen = {**s, "last_viewed_at": "2026-10-29T09:10:00Z"}            # looked at an hour ago, not now
+    assert tui.row_tip(seen, "pane", False, {}, now).splitlines()[4] == "👁 last looked at 1h00 ago"
+    assert tui.row_tip(seen, "pane", False, {}, now, looked=True).splitlines()[4] == "👁 on screen now"
     ended = {"key": "k", "host_id": "laptop", "harness": "claude", "live_status": "ended", "ended": True, "last_activity": "2026-10-29T08:10:00Z"}
     t2 = tui.row_tip(ended, "resume", True, {}, now).splitlines()
-    assert t2[0] == "– ended (shown with e), last active 2h00 ago" and t2[1] == "▶ on the left now" and len(t2) == 3
-    b = SimpleNamespace(sessions=[s], reach={s["key"]: "pane"}, visible_key=None, cfg=SimpleNamespace(ssh={}))
+    assert t2[0] == "– ended (shown with e), last active 2h00 ago" and t2[1] == "▶ on the left now" and len(t2) == 4
+    b = SimpleNamespace(sessions=[s], reach={s["key"]: "pane"}, visible_key=None, on_screen=set(), cfg=SimpleNamespace(ssh={}))
     assert tui.CtxApp.tip_for(b, s["key"]).startswith("◐ waiting") and tui.CtxApp.tip_for(b, "gone") is None
     assert tui.CtxApp.tip_for(b, "ws:me/proj@main").startswith("▾ proj@main: the sessions")
+    b.on_screen = {s["key"]}
+    assert "👁 on screen now" in tui.CtxApp.tip_for(b, s["key"])      # the board's own view, not the hub's mark
 
 
 # -- numbered rows and Alt+1…9 ----------------------------------------------------------------------------------
@@ -270,7 +275,7 @@ async def test_the_board_numbers_its_session_rows_in_the_order_shown(tmp_path, m
         assert not app.query("#attention") and "1 waiting on you" in app.query_one("#summary").render().plain
         t = app.query_one("#table")
         i = t.get_row_index(DEV)
-        assert t.rows[t.coordinate_to_cell_key((i, 0)).row_key].height == 2 and "└ Ship it?" in t.get_row_at(i)[3].plain
+        assert t.rows[t.coordinate_to_cell_key((i, 0)).row_key].height == 2 and "└ Ship it?" in t.get_row_at(i)[4].plain
         assert all(t.rows[t.coordinate_to_cell_key((j, 0)).row_key].height == 1 for j in range(t.row_count) if j != i)
         bar = app.query_one("#keys")
         shown = bar.render().plain
@@ -454,21 +459,181 @@ async def test_no_row_overflows_the_pane_so_none_is_hidden(tmp_path, monkeypatch
     cfg = Config(); cfg.hub.token = "t"; cfg.collector.host_id = "laptop"
     monkeypatch.setattr(tui.tmux, "in_tmux", lambda: False)
     monkeypatch.setattr(tui.CtxApp, "listen_ws", lambda self: None)
-    # the title keeps 8 columns; what gives way, in order: the repo, the host, +N, then the ◐ age
-    keeps = {34: ("cc ", False, False, False), 40: ("cc ", False, True, True), 50: ("cc·devbox ", False, True, True),
-             60: ("cc·devbox ", True, True, True), 90: ("cc·devbox ", True, True, True)}
+    # the title keeps 8 columns; what gives way, in order: the repo, the host, +N, then the ◐ age. Each width is the
+    # old one plus the 5 the seen column took out of the row's budget.
+    keeps = {39: ("cc ", False, False, False), 45: ("cc ", False, True, True), 55: ("cc·devbox ", False, True, True),
+             65: ("cc·devbox ", True, True, True), 95: ("cc·devbox ", True, True, True)}
     for width, (where, repo, unseen, asked) in keeps.items():
         app = tui.CtxApp(cfg, None)
         app.client._c = TestClient(Hub(store, token="t").app(), headers=H)
         async with app.run_test(size=(width, 50)) as pilot:
             await pilot.pause(1)
             t = app.query_one("#table")
-            assert t.row_count == 5 and t.virtual_size.width <= t.size.width, (width, t.virtual_size, t.get_row_at(0)[3].plain)
+            assert t.row_count == 5 and t.virtual_size.width <= t.size.width, (width, t.virtual_size, t.get_row_at(0)[4].plain)
             assert not t.show_horizontal_scrollbar and t.size.height == 10            # 5 rows + 5 ↳ lines, all shown
-            row = t.get_row_at(0)[3].plain.split("\n")[0][2:]                         # after the reach glyph (⇢)
+            row = t.get_row_at(0)[4].plain.split("\n")[0][2:]                         # after the reach glyph (⇢)
             assert row.startswith(where) and ("@feat" in row) is repo, (width, row)
             assert row.endswith(" +1") is unseen and (" ◐" in row) is asked, (width, row)
             assert "a title" in row and len(row) == app._label_width() - 2, (width, row)   # the title fills the rest
+            assert t.get_row_at(0)[3].plain == "1h00 "                                 # its seen column, past an hour
+
+
+# -- what the board is looking at (seen column, and keeping last_viewed_at current) -------------------------------
+class _LookClient:
+    """A hub that records what these tests ask it to mark viewed; the keys in ``raises`` refuse their first post."""
+
+    def __init__(self, rows, raises=()):
+        self.rows, self.raises = rows, set(raises)
+        self.posted: list[tuple[str, str]] = []
+
+    def viewed(self, key, at):
+        if key in self.raises:
+            self.raises.discard(key)
+            raise RuntimeError("hub down")
+        self.posted.append((key, at))
+
+    def sessions(self, host=None, live_only=False):
+        return {"sessions": [dict(s) for s in self.rows], "change": 1}
+
+    def session(self, key, turns=50):
+        return dict(next((s for s in self.rows if s["key"] == key), {"key": key}), turns=[], asks=[], ledger=[],
+                    messages=[])
+
+    def attention(self, host=None):
+        return {"items": []}
+
+    def hosts(self):
+        return [{"host_id": "laptop"}]
+
+    def spend(self, frm, to, host=None):
+        return None
+
+    def ws_url(self):
+        return "ws://x/v1"
+
+
+def _looker(rows, raises=()) -> tuple[tui.CtxApp, _LookClient]:
+    """A board nothing else is touching: no mount, no refresh, just the looked-at tracking and the rows it feeds."""
+    cfg = Config(); cfg.hub.token = "t"; cfg.collector.host_id = "laptop"
+    app = tui.CtxApp(cfg, None)
+    app.sessions = [dict(s) for s in rows]
+    app.client = _LookClient(rows, raises)
+    return app, app.client
+
+
+_A, _B, _C = "laptop/claude/a", "laptop/claude/b", "laptop/claude/c"
+
+
+async def test_a_refresh_tracks_what_the_board_can_see(tmp_path, monkeypatch):
+    """The refresh worker is the only thing that knows the viewer pane and this window's rows, so it is what keeps
+    last_viewed_at current — nothing has to remember to mark a session viewed."""
+    cfg = Config(); cfg.hub.token = "t"; cfg.collector.host_id = "laptop"
+    rows = [{"key": _A, "host_id": "laptop", "harness": "claude", "session_id": "a", "live_status": "idle",
+             "last_activity": "2026-10-29T10:00:00Z", "turn_count": 1, "meta": {}, "open_asks": []},
+            {"key": _B, "host_id": "laptop", "harness": "claude", "session_id": "b", "live_status": "idle",
+             "last_activity": "2026-10-29T10:00:00Z", "turn_count": 1, "meta": {}, "open_asks": []}]
+    monkeypatch.setattr(tui.tmux, "in_tmux", lambda: True)
+    monkeypatch.setattr(tui.tmux, "reap_viewer", lambda *a, **k: None)
+    monkeypatch.setattr(tui.tmux, "restore_viewer", lambda *a, **k: None)
+    monkeypatch.setattr(tui.tmux, "panes", lambda *a, **k: [])
+    monkeypatch.setattr(tui.tmux, "reach_all", lambda sessions, host=None, ssh=None: {})
+    monkeypatch.setattr(tui.tmux, "visible_key", lambda ps=None, sessions=None: _A)
+    monkeypatch.setattr(tui.tmux, "on_screen_keys", lambda ps=None, sessions=None: {_B})
+    monkeypatch.setattr(tui.CtxApp, "listen_ws", lambda self: None)
+    monkeypatch.setattr(tui.CtxApp, "join_tmux", lambda self: None)
+    app = tui.CtxApp(cfg, None)
+    app.client = _LookClient(rows)
+    async with app.run_test(size=(60, 30)) as pilot:
+        await pilot.pause(1)
+        assert sorted(k for k, _ in app.client.posted) == [_A, _B]     # the viewer's row and this window's, at once
+        assert app._looked == {_A, _B}
+        app.client.posted.clear()
+        app.refresh_data(); await pilot.pause(1)                       # still looking: nothing to say
+        assert app.client.posted == []
+
+
+def test_the_first_look_posts_its_viewed_once_and_then_only_every_minute():
+    app, hub = _looker([{"key": _A}, {"key": _B}])
+    app._track_looked({_A}, 1000.0)
+    assert [k for k, _ in hub.posted] == [_A] and hub.posted[0][1].endswith("Z")
+    app._track_looked({_A}, 1001.0)                                    # still looking at it a second later
+    assert [k for k, _ in hub.posted] == [_A]
+    app._track_looked({_A}, 1000.0 + tui.LOOK_REFRESH_S)               # a minute on: say so again
+    assert [k for k, _ in hub.posted] == [_A, _A]
+    app._track_looked({_A}, 1000.0 + tui.LOOK_REFRESH_S + 30)          # and not yet
+    assert [k for k, _ in hub.posted] == [_A, _A]
+
+
+def test_looking_away_posts_it_once_and_a_hub_that_refuses_is_not_the_board_problem():
+    app, hub = _looker([{"key": _A}, {"key": _B}])
+    posted = lambda: [k for k, _ in hub.posted]
+    app._track_looked({_A, _B}, 1000.0)
+    assert sorted(posted()) == sorted([_A, _B])                       # a set: either order
+    hub.posted.clear()
+    app._track_looked({_A}, 1010.0)                                    # B went off the screen: marked once, there
+    assert posted() == [_B]
+    hub.posted.clear()
+    app._track_looked(set(), 1020.0)                                   # so did A
+    assert posted() == [_A]
+    hub.posted.clear()
+    app._track_looked(set(), 1030.0)                                   # nothing on screen and nothing left: nothing
+    assert posted() == []
+    app._track_looked({_B}, 1040.0)                                    # back on: marked afresh
+    assert posted() == [_B] and app._looked == {_B} and app._looked_posted[_B] == 1040.0
+    app, hub = _looker([{"key": _A}, {"key": _B}], raises={_A})        # A's post raises
+    app._track_looked({_A, _B}, 1000.0)
+    assert posted() == [_B] and app._looked == {_A, _B}                # B was still marked, A's failed post isn't held
+    app._track_looked({_A, _B}, 1001.0)
+    assert posted() == [_B, _A]                                        # A asked again, B kept its minute
+
+
+async def test_a_row_shows_now_an_age_or_a_dash_for_since_you_last_looked(tmp_path, monkeypatch):
+    """The seen column: now for what the board has on its screen, an age for what it marked, and – for what it never
+    opened. The rows stay inside the pane: a horizontal scrollbar would hide the last one."""
+    from datetime import datetime, timedelta, timezone
+    ago = lambda m: (datetime.now(timezone.utc) - timedelta(minutes=m)).isoformat().replace("+00:00", "Z")
+    store = Store(tmp_path / "hub.db")
+    NOW_, ON, OLD, NEVER = "laptop/claude/n", "laptop/claude/on", "laptop/claude/old", "laptop/claude/never"
+    for k in (NOW_, ON, OLD, NEVER):
+        _session(store, k, when=ago(10))
+    store.mark_viewed(NOW_, ago(30)); store.mark_viewed(ON, ago(30))   # ON is on screen now, so its mark is current
+    store.mark_viewed(OLD, ago(75))
+    _live(store, "laptop", *((k, "idle") for k in (NOW_, ON, OLD, NEVER)))
+    cfg = Config(); cfg.hub.token = "t"; cfg.collector.host_id = "laptop"
+    monkeypatch.setattr(tui.tmux, "in_tmux", lambda: False)
+    monkeypatch.setattr(tui.CtxApp, "listen_ws", lambda self: None)
+    for width in (40, 60):
+        app = tui.CtxApp(cfg, None)
+        app.client._c = TestClient(Hub(store, token="t").app(), headers=H)
+        async with app.run_test(size=(width, 30)) as pilot:
+            await pilot.pause(1)
+            app.visible_key, app.on_screen = NOW_, {ON}                # one in the viewer, one in this window
+            app.render_table()
+            t = app.query_one("#table")
+            assert not t.show_horizontal_scrollbar and t.virtual_size.width <= t.size.width, (width, t.virtual_size)
+            seen = {t.coordinate_to_cell_key((i, 0)).row_key.value: t.get_row_at(i)[3].plain.strip()
+                    for i in range(t.row_count)}                        # the column pads what it holds to 4
+            assert seen[NOW_] == "now" and seen[ON] == "now", (width, seen)   # the viewer's row and this window's
+            assert seen[OLD] == "1h15", (width, seen)
+            assert seen[NEVER] == "–", (width, seen)
+
+
+async def test_a_row_the_board_is_looked_at_says_so_in_its_detail(tmp_path, monkeypatch):
+    store = Store(tmp_path / "hub.db")
+    _session(store, LAP, when="2026-10-29T10:00:00Z")
+    store.mark_viewed(LAP, "2026-10-29T09:00:00Z")
+    cfg = Config(); cfg.hub.token = "t"; cfg.collector.host_id = "laptop"
+    monkeypatch.setattr(tui.tmux, "in_tmux", lambda: False)
+    monkeypatch.setattr(tui.CtxApp, "listen_ws", lambda self: None)
+    app = tui.CtxApp(cfg, None)
+    app.client._c = TestClient(Hub(store, token="t").app(), headers=H)
+    async with app.run_test(size=(60, 30)) as pilot:
+        await pilot.pause(1)
+        assert " · seen " in app.query_one("#detail_text").render().plain
+        app.on_screen = {LAP}                                          # it came onto the screen: the mark is moot
+        app.render_detail(store.session(LAP))
+        t = app.query_one("#detail_text").render().plain
+        assert " · on screen now" in t and " · seen " not in t
 
 
 def test_the_tracker_llm_is_set_by_env_without_a_config_file(monkeypatch):

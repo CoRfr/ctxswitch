@@ -89,7 +89,7 @@ def _board(monkeypatch, rows, pools=None) -> tui.CtxApp:
 def _styles(app, key: str) -> tuple[str, str]:
     """(the account label's style, the ⌂'s style) on a session's row."""
     t = app.query_one("#table")
-    cell = next(t.get_row_at(i)[3] for i in range(t.row_count) if t.coordinate_to_cell_key((i, 0)).row_key.value == key)
+    cell = next(t.get_row_at(i)[4] for i in range(t.row_count) if t.coordinate_to_cell_key((i, 0)).row_key.value == key)
     def at(i):
         return " ".join(" ".join(sorted(str(sp.style).split())) for sp in cell.spans if sp.start <= i < sp.end) if i >= 0 else ""
     return at(cell.plain.find("cc·laptop")), at(cell.plain.find("⌂"))
@@ -97,7 +97,7 @@ def _styles(app, key: str) -> tuple[str, str]:
 
 def _labels(app) -> dict[str, str]:
     t = app.query_one("#table")
-    return {t.coordinate_to_cell_key((i, 0)).row_key.value: t.get_row_at(i)[3].plain
+    return {t.coordinate_to_cell_key((i, 0)).row_key.value: t.get_row_at(i)[4].plain
             for i in range(t.row_count) if t.coordinate_to_cell_key((i, 0)).row_key.value.startswith("laptop")
             or t.coordinate_to_cell_key((i, 0)).row_key.value.startswith("devbox")}
 

@@ -411,5 +411,5 @@ async def test_a_board_on_this_host_also_lists_what_it_runs_on_other_hosts(monke
         keys = {s["key"] for s in app.sessions}
         assert keys == {"laptop/claude/a1", "gpu-host/shell/s1"}
         t = app.query_one("#table")
-        labels = [t.get_row_at(i)[3].plain for i in range(t.row_count)]
+        labels = [t.get_row_at(i)[4].plain for i in range(t.row_count)]
         assert any("sh·gpu-host" in lb for lb in labels) and not any("·laptop" in lb for lb in labels)
