@@ -142,3 +142,25 @@ async def test_a_refresh_keeps_the_hovered_row_and_does_not_replace_an_unchanged
         await pilot.pause()
         assert t.hover_coordinate.row == 2                             # still the row under the mouse
         assert t.tooltip is tip                                        # the same object: never reassigned
+
+
+@pytest.mark.asyncio
+async def test_a_rows_tooltip_survives_wobbles_and_the_mouse_landing_on_it(monkeypatch, tmp_path):
+    """Textual hides a shown tooltip on any move inside its widget (the whole list), and draws it just below the
+    pointer where a small downward move lands ON it: both dismissed a row's tooltip at once (2026-12-01)."""
+    from textual.widgets._tooltip import Tooltip
+    app = _list_board(monkeypatch, tmp_path, n=3)
+    async with app.run_test(size=(62, 79), tooltips=True) as pilot:
+        await pilot.pause()
+        t = _table(app)
+        tip = app.screen.get_child_by_type(Tooltip)
+        await pilot.hover(t, offset=(10, 0))                          # row 1
+        await pilot.pause(app.TOOLTIP_DELAY + 0.3)
+        assert tip.display and t.tooltip == app.tip_for("laptop/claude/s1"), "shown after the delay"
+        await pilot.hover(t, offset=(14, 0))                          # along the same row
+        await pilot.pause()
+        assert tip.display, "a move along the row keeps it"
+        await pilot.hover(t, offset=(14, 1))                          # one row down: where the tooltip is drawn
+        await pilot.pause()
+        assert app.screen.get_widget_at(*app.mouse_position)[0] is t, "the row beneath the tooltip is under the mouse"
+        assert tip.display and t.tooltip == app.tip_for("laptop/claude/s2"), "still shown, now row 2's words"

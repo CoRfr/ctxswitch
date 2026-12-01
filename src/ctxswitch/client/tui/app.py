@@ -35,7 +35,10 @@ from pathlib import Path
 from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
-from textual.screen import ModalScreen, Screen
+from rich.cells import cell_len
+from textual import errors
+from textual.screen import HoverWidgets, ModalScreen, Screen
+from textual.widgets._tooltip import Tooltip
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import DataTable, Input, Static
@@ -206,7 +209,7 @@ def legend_sections() -> list[tuple[str, list[tuple[str, str, str]]]]:
          [(g, REACH_STYLE.get(r, ""), tmux.REACH_HELP[r]) for r, g in tmux.REACH_GLYPH.items() if r != "none"]),
         ("ROW", [("1", "dim", "its number: 1…9 selects it here, Alt+1…9 opens it from any pane of the ctx session"),
                  ("3m", "dim", "time in this state (live), or since it was last active (ended)"),
-                 ("👁", "dim", ("on screen now: the seen column's \"now\" = the board has it up this second (the viewer "
+                 ("🔭", "dim", ("on screen now: the seen column's \"now\" = the board has it up this second (the viewer "
                                 "pane, or a row of this window); an age, or –, = how long since you last looked"))] +
          [(h, "dim", f"{HARNESS_NAME.get(k, k)}, then its host ({h}·devbox)") for k, h in fmt.HARNESS.items()] +
          [("◐4m", "bold yellow", "a question has waited this long"), ("+2", "bold cyan", "exchanges since you last looked"),
@@ -241,7 +244,8 @@ def legend() -> Text:
     for title, rows in legend_sections():
         t.append(title + "\n", style="bold")
         for glyph, style, words in rows:
-            t.append(f"  {glyph:<8}", style=style); t.append(words + "\n")
+            t.append(f"  {glyph}{' ' * max(0, 8 - cell_len(glyph))}", style=style)   # cells, not chars: 🔭 is 2 wide
+            t.append(words + "\n")
         t.append("\n")
     return t
 
@@ -490,9 +494,9 @@ def row_tip(s: dict, reach: str, on_left: bool, ssh: dict, now: datetime, looked
         lines.append(f"+{s['unseen']} exchange{'s' if s['unseen'] != 1 else ''} since you last looked")
     if misplaced_mark(s):
         lines.append(f"{fmt.MISPLACE_GLYPH} a prompt here may belong to another session: the detail says where (t, o)")
-    lines.append("👁 on screen now" if looked else
-                 f"👁 last looked at {fmt.age(s.get('last_viewed_at'), now)} ago" if s.get("last_viewed_at") else
-                 "👁 never opened")
+    lines.append("🔭 on screen now" if looked else
+                 f"🔭 last looked at {fmt.age(s.get('last_viewed_at'), now)} ago" if s.get("last_viewed_at") else
+                 "🔭 never opened")
     lines.append(f"{HARNESS_NAME.get(s.get('harness', ''), s.get('harness', ''))} on {s.get('host_id', '?')} · {fmt.repo_label(s)}")
     if s.get("continues"):
         lines.append(f"continues {s['continues']} (handoff)")
@@ -501,6 +505,43 @@ def row_tip(s: dict, reach: str, on_left: bool, ssh: dict, now: datetime, looked
     if s.get("handed_off"):
         lines.append(f"handoff to {s['handed_off'].get('to')} started, waiting for the new session")
     return "\n".join(lines)
+
+
+class BoardScreen(Screen):
+    """The board's main screen, with tooltips that stay put on the session list (2026-12-01). Textual draws a
+    tooltip just below the pointer and hit-tests it like any widget, so a small downward wobble put the mouse ON the
+    tooltip, which read as leaving the row and dismissed it; and it hides a shown tooltip on any move inside its
+    widget, which here is the whole list. So: the tooltip is never what's under the mouse (the row beneath it is, and
+    a click goes through to it), and while the mouse stays on the list the tooltip stays shown — moving to another
+    row swaps in that row's words at once (Board.sync_tooltip) instead of hiding and re-arming the delay."""
+
+    def get_widget_at(self, x: int, y: int):
+        for widget, region in self.get_widgets_at(x, y):
+            return widget, region
+        raise errors.NoWidget(f"No widget under screen coordinate ({x}, {y})")
+
+    def get_widgets_at(self, x: int, y: int):
+        return ((w, r) for w, r in super().get_widgets_at(x, y) if not isinstance(w, Tooltip))
+
+    def get_hover_widgets_at(self, x: int, y: int):
+        widgets = iter(self.get_widgets_at(x, y))
+        try:
+            top = next(widgets)
+        except StopIteration:
+            raise errors.NoWidget(f"No hover widget under screen coordinate ({x}, {y})") from None
+        if top[0]._has_hover_style:
+            return HoverWidgets(top, top)
+        return HoverWidgets(top, next(((w, r) for w, r in widgets if w._has_hover_style), None))
+
+    def _handle_mouse_move(self, event) -> None:
+        try:
+            tip = self.get_child_by_type(Tooltip)
+        except Exception:                               # noqa: BLE001 - tooltips off: nothing to keep
+            return super()._handle_mouse_move(event)
+        shown, owner = tip.display, self._tooltip_widget
+        super()._handle_mouse_move(event)
+        if shown and not tip.display and isinstance(owner, Board) and self._tooltip_widget is owner:
+            tip.display = True                          # still on the list: keep it; the hover swaps its words
 
 
 class Board(DataTable):
@@ -1031,6 +1072,9 @@ class CtxApp(App):
         # P's local-pool panel, under the CPU/GPU one: it reads this machine's own commands, so it needs no hub
         yield PoolPanel("", id="pool")
         yield KeyBar(id="keys")
+
+    def get_default_screen(self) -> Screen:
+        return BoardScreen(id="_default")              # keeps a row's tooltip through small mouse moves
 
     def on_mount(self) -> None:
         t = self.query_one("#table", DataTable)

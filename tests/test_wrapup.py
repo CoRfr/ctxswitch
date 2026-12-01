@@ -157,10 +157,10 @@ def test_a_rows_tooltip_says_it_in_words():
     assert tip[0] == "◐ waiting on you: a question, plan, permission prompt or dialog, 3m"
     assert tip[1] == "◐ [plain] waiting 4m: Ship it?"
     assert tip[2].startswith("◆ in ctx's tmux") and tip[3] == "+2 exchanges since you last looked"
-    assert tip[4] == "👁 never opened" and tip[5].startswith("pi on devbox · proj")
+    assert tip[4] == "🔭 never opened" and tip[5].startswith("pi on devbox · proj")
     seen = {**s, "last_viewed_at": "2026-10-29T09:10:00Z"}            # looked at an hour ago, not now
-    assert tui.row_tip(seen, "pane", False, {}, now).splitlines()[4] == "👁 last looked at 1h00 ago"
-    assert tui.row_tip(seen, "pane", False, {}, now, looked=True).splitlines()[4] == "👁 on screen now"
+    assert tui.row_tip(seen, "pane", False, {}, now).splitlines()[4] == "🔭 last looked at 1h00 ago"
+    assert tui.row_tip(seen, "pane", False, {}, now, looked=True).splitlines()[4] == "🔭 on screen now"
     ended = {"key": "k", "host_id": "laptop", "harness": "claude", "live_status": "ended", "ended": True, "last_activity": "2026-10-29T08:10:00Z"}
     t2 = tui.row_tip(ended, "resume", True, {}, now).splitlines()
     assert t2[0] == "– ended (shown with e), last active 2h00 ago" and t2[1] == "▶ on the left now" and len(t2) == 4
@@ -168,7 +168,7 @@ def test_a_rows_tooltip_says_it_in_words():
     assert tui.CtxApp.tip_for(b, s["key"]).startswith("◐ waiting") and tui.CtxApp.tip_for(b, "gone") is None
     assert tui.CtxApp.tip_for(b, "ws:me/proj@main").startswith("▾ proj@main: the sessions")
     b.on_screen = {s["key"]}
-    assert "👁 on screen now" in tui.CtxApp.tip_for(b, s["key"])      # the board's own view, not the hub's mark
+    assert "🔭 on screen now" in tui.CtxApp.tip_for(b, s["key"])      # the board's own view, not the hub's mark
 
 
 # -- numbered rows and Alt+1…9 ----------------------------------------------------------------------------------
