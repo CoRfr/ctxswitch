@@ -125,7 +125,9 @@ def test_a_shell_opens_in_the_viewer_tagged_shell(server, monkeypatch, tmp_path)
     viewer, tui = sorted((p for p in ps if p.window_name == "mgr"), key=lambda p: p.index)
     monkeypatch.setenv("TMUX_PANE", tui.id)
     monkeypatch.setenv("SHELL", "/bin/sh")                        # deterministic: not whatever the runner logs in with
-    assert tmux.new_agent("shell", str(tmp_path)) == f"new shell in {tmp_path}"
+    ctx = tmp_path / "ctx"; ctx.write_text('#!/bin/sh\nexec "${SHELL:-sh}"\n'); ctx.chmod(0o755)
+    monkeypatch.setattr(tmux, "_ctx_bin", lambda: str(ctx))       # conftest's stub ctx exits at once, which would
+    assert tmux.new_agent("shell", str(tmp_path)) == f"new shell in {tmp_path}"    # close the window before the swap
     ps = tmux.panes()
     v = tmux.viewer_pane(ps)
     assert v.role == "shell" and v.window_name == "mgr"           # swapped into the viewer, as an agent is
@@ -386,11 +388,13 @@ def test_on_screen_is_the_window_being_looked_at_and_open_switches_to_it(server,
     tmux.tag(viewer.id, v["key"])
     assert tmux.on_screen_keys(sessions=[s, v]) == set()                 # nobody attached: nothing is on screen
     client = subprocess.Popen(["script", "-qfc", f"tmux -L {SOCK} attach -t ctx", "/dev/null"],
-                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              env={**os.environ, "TERM": "xterm-256color"})   # tmux refuses a client with no usable
+    try:                                                                      # TERM: a container's shell has none
         for _ in range(50):
             if tm("list-clients", check=False): break
             time.sleep(0.1)
+        assert tm("list-clients", check=False), "the attach never made a client, so nothing is on screen"
         assert tmux.on_screen_keys(sessions=[s, v]) == {v["key"]}       # looking at mgr: the viewer's session
         tm("select-window", "-t", "ctx:hand")
         assert tmux.on_screen_keys(sessions=[s, v]) == {s["key"]}       # looking at its own window: that one, not the viewer
