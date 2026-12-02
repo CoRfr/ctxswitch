@@ -200,20 +200,30 @@ def test_the_user_prompt_still_sees_the_exit_code(pane):
 
 def test_the_output_tail_gets_truncated(pane):
     # the real cap is 16 MiB; a cap one prompt's worth below what the next command writes proves the same rule.
-    # pipe-pane's cat lands a beat late, so the cut can fall on the following prompt: keep the prompt coming.
+    # pipe-pane's cat lands a beat late, so the cut can fall on any later prompt: the prompts have to keep coming
+    # while we wait. Four of them and then polling in silence read as "still under the cap" on a runner slow enough
+    # for the 90 bytes to land after the last one, and the start record we're really waiting for never came.
     cap = pane.out.stat().st_size + 20
     send(pane, f"export CTX_SHELL_MAX_OUT={cap}")
     send(pane, "printf '%s' " + "a" * 90)
-    for _ in range(4):
-        send(pane, ":")
-    assert wait_for(lambda: pane.out.stat().st_size <= cap), "the capture kept growing past the cap"
+
+    def prompted_until(pred, why, limit=20.0):
+        """Poll with a prompt per pass: each one is another look at the size and another start record."""
+        end = time.time() + limit
+        while time.time() < end:
+            if pred():
+                return
+            send(pane, ":")
+            time.sleep(0.25)                    # a prompt a quarter second: bash needs the rest to have read it
+        raise AssertionError(why)
 
     def restarted():
         rs = records(pane.log)
-        big = [r for r in rs if r["t"] == "end" and r["out"] > cap]
+        big = [r for r in rs if r["t"] == "end" and r["out"] > cap]      # the capture did pass the cap
         return bool(big) and any(s["out"] < big[-1]["out"] for s in rs if s["t"] == "start" and s["n"] > big[-1]["n"])
-    # the start record after the truncation lands a beat after the capture shrinks: wait for it, don't read once
-    assert wait_for(restarted), "offsets did not restart after the truncation"
+    # the record after the truncation lands a beat after the capture shrinks, and the size alone can't tell a cut
+    # from a capture that hasn't caught up yet: the start under the big end's offset is the whole rule.
+    prompted_until(restarted, "the capture never passed the cap, or its offsets never restarted after the cut")
 
 
 def test_a_resumed_shell_adds_to_the_same_transcript(pane):
