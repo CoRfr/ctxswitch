@@ -83,13 +83,32 @@ def _every_harness_present(tmp_path, monkeypatch):
     Here they are always there: stub executables in the test's own dir, so the check sees a real file and a test that
     runs one gets a shell script that exits 0 rather than a file that doesn't exist. A test wanting a real agent
     puts its own bin dir first on PATH, which this doesn't shadow, or names `_ctx_bin` itself."""
+    d = tmp_path / "harness-bins"          # not tmp_path itself: a test makes a tmp_path/"claude" dir of its own
+    d.mkdir()
     bins = {}
     for name in HARNESS_BINS:
-        p = tmp_path / name
+        p = d / name
         p.write_text('#!/bin/sh\nexit 0    # present for the install checks; a test that runs it wants nothing\n')
         p.chmod(0o755)
         bins[name] = str(p)
     monkeypatch.setattr(shutil, "which", installed(bins))
+
+
+@pytest.fixture(autouse=True)
+def _this_host_is_laptop(monkeypatch):
+    """And no test asks the machine what this host is called. `tmux._this_host` reads it through config.load — the
+    operator's config.toml, else the hostname — so the key a new shell session gets, and every session said to live
+    here, came out as the container's node name in a suite written around "laptop". The same pin a test that names a
+    session already sets on its own Config (cfg.collector.host_id = "laptop"); this is that one for the code that
+    reads the config instead of being handed one. A test wanting another name patches tmux._this_host itself."""
+    from ctxswitch.common import config
+    real = config.load
+
+    def load(*a, **kw):
+        cfg = real(*a, **kw)
+        cfg.collector.host_id = cfg.collector.host_id or "laptop"     # a test's own name always wins
+        return cfg
+    monkeypatch.setattr(config, "load", load)
 
 
 @pytest.fixture
