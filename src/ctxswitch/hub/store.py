@@ -101,7 +101,8 @@ MATCH_CHARS = 200                                   # a turn is the message's wh
 MSG_OPEN = ("queued", "sent")
 SENT_STALE_S = 6 * 3600                               # a `sent` message past this stops holding the sender's queue
                                                       # (a mid-turn delivery can stay `sent` whatever the hub does)
-AGENT_PER_HOUR = 20                                 # messages one agent session may send in an hour
+AGENT_PER_HOUR = 5000                               # messages one agent session may send in an hour (raised from 20 by
+                                                    # the operator, 2026-12-01)
 AGENT_BACKLOG = 5                                   # ... and how many of one sender's messages to one recipient may
                                                     # sit undelivered: a session in one long tool call takes them in
                                                     # order when it returns, so the sender isn't refused for minutes
