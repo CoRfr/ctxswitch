@@ -77,14 +77,13 @@ HARNESS_BINS = ("claude", "pi", "agy", "ctx")
 
 
 @pytest.fixture(autouse=True)
-def _every_harness_present(tmp_path, monkeypatch):
+def _every_harness_present(tmp_path_factory, monkeypatch):
     """n's picker and `ctx tmux new` ask the machine what's installed, so a clean container with none of them on PATH
     answered "claude is not installed on this host" where the laptop opens a window, and n offered the shell alone.
-    Here they are always there: stub executables in the test's own dir, so the check sees a real file and a test that
-    runs one gets a shell script that exits 0 rather than a file that doesn't exist. A test wanting a real agent
-    puts its own bin dir first on PATH, which this doesn't shadow, or names `_ctx_bin` itself."""
-    d = tmp_path / "harness-bins"          # not tmp_path itself: a test makes a tmp_path/"claude" dir of its own
-    d.mkdir()
+    Here they are always there: stub executables, so the check sees a real file and a test that runs one gets a script
+    that exits 0 rather than a path that doesn't exist. A test wanting a real agent puts its own bin dir first on
+    PATH, which this doesn't shadow, or names `_ctx_bin` itself. Not in tmp_path: several tests list that directory."""
+    d = tmp_path_factory.mktemp("harness-bins")
     bins = {}
     for name in HARNESS_BINS:
         p = d / name
