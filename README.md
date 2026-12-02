@@ -256,8 +256,8 @@ that can't be reached by ssh is still on the board and still takes messages, it 
 - **SINCE YOU LOOKED**: what's new since you last opened it (on any machine): how many exchanges, and the
   decisions, claims and instructions they added. Not shown before you've opened it once. The list row's `+N` is
   the same count;
-- **MESSAGES**: what you sent it with `m` or `ctx send`, and what other agents sent it (`from <session>`), and where
-  each one is (see Messages);
+- **MESSAGES**: what you sent it with `m` or `ctx send` (one relayed from elsewhere reads `you (via alice@bridge/phone-1)`),
+  and what other agents sent it (`from <session>`), and where each one is (see Messages);
 - **YOUR INSTRUCTIONS**: standing rules you gave it that are still in force, numbered for `i`, with the exchange
   (`#12`) they came from;
 - **AGENT SAYS**: its latest claims: `✓` done / tests pass, `✗` tests fail, `!` blocked;
@@ -613,6 +613,21 @@ session as a new prompt, so the agent works on it like anything you type there:
   sends it twice. A queued message can be cancelled with `ctx send --cancel <id>`.
 - Windows-native Claude (`cw`) sessions can't take messages. Set `[collector] accept_messages = false` on a host
   to refuse all of them there.
+
+**From another app.** A service that relays your own messages — a phone app talking to the hub through its own
+front door — posts them like `ctx send` does and says so with `origin`, so the session keeps your weight but shows
+where the message came from:
+
+| API | fields | |
+|---|---|---|
+| `POST /v1/sessions/{key}/messages` | `body`, `from_host`, `answers`, `from_key`, `origin` | queue a message for one session; `origin` = `name@app` or `name@app/device` (`alice@bridge/phone-1`), at most 96 characters, never together with `from_key` |
+| `POST /v1/workstreams/messages` | `workstream`, `body`, `from_host`, `origin` | the same for whichever session works on that repo + branch |
+
+It's a claim by whoever holds the hub token (who can already post messages as you), not something the hub verifies.
+The session is shown `Message from alice@bridge/phone-1 (sent with ctxswitch):`, the board and `ctx show` read that
+message `you (via alice@bridge/phone-1)`, and the exchange still counts as yours — the ledger and recap can add that
+it came in through the bridge. Both the hook's and the tracker's "that looks like another session's work" check
+recognise the header, so a bridged message is never flagged as misplaced.
 
 ### Messaging the work, not a session
 `W` (or `m` on a workstream header), or `ctx send --work <session> "text"`, sends to that session's workstream

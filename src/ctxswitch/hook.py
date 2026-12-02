@@ -32,6 +32,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ctxswitch.common import inject                       # stdlib only, like everything here (the heads it matches)
+
 EVENTS = ("SessionStart", "SessionEnd", "Notification", "PermissionRequest", "PermissionDenied",
           "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "Stop", "PreToolUse")
 # A dialog's tool_use can reach the transcript late (2.1.312: missing for a minute while the dialog was up), so the
@@ -147,12 +149,11 @@ def brief_claude(d: dict) -> str | None:
 
 
 def _misplace_skip(prompt: str) -> bool:
-    """What is never checked: slash commands, ctxswitch's own deliveries (operator messages and peer messages are
-    injected, not typed; the two heads are collector/deliver.py's HEADER and agent_header's first line, repeated here
-    because this runs on every prompt and stays stdlib-light), and prompts too short to say anything about."""
+    """What is never checked: slash commands, ctxswitch's own deliveries (operator messages, bridged ones naming who
+    relayed them, and peer messages are injected, not typed — the heads are common/inject.py's, and this runs on every
+    prompt, so the one regex there is the whole check), and prompts too short to say anything about."""
     return (prompt.startswith("/") or prompt.lstrip().startswith("<") or len(prompt.split()) < 4 or
-            prompt.startswith("Message from the operator (sent with ctxswitch)") or
-            prompt.startswith("Message from another agent session, not from the operator"))
+            bool(inject.OPERATOR_HEAD.match(prompt)) or prompt.startswith(inject.AGENT_HEAD))
 
 
 def _confirm_hash(key: str, prompt: str) -> str:

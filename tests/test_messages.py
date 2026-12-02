@@ -11,11 +11,13 @@ from starlette.testclient import TestClient
 from conftest import unix_sockets_ok
 from ctxswitch.client import fmt
 from ctxswitch.collector import deliver
+from ctxswitch.common import inject
 from ctxswitch.collector.main import Collector
 from ctxswitch.common.config import Config
 from ctxswitch.common.schema import Liveness
 from ctxswitch.hub.api import Hub
 from ctxswitch.hub.store import Store
+from ctxswitch.hub.tracker.recap import build_prompt
 
 NOW = "2026-10-29T10:00:00Z"
 KEY = "laptop/claude/s1"
@@ -42,7 +44,7 @@ def test_lifecycle_rewrites_the_delivering_turn_as_yours(tmp_path):
     store.upsert_turns(KEY, [_turn(0, deliver.HEADER + "Please run the tests and report.")], None)
     assert store.messages(KEY)[0]["status"] == "queued"                 # not sent yet: no match, even if the text is there
     assert store.outbox("laptop") == [{"id": mid, "key": KEY, "body": "Please   run the tests\nand report.", "harness": "claude",
-                                     "from_key": None, "from_title": None}]
+                                     "from_key": None, "origin": None, "from_title": None}]
     assert not store.set_message_status(mid, "devbox", "sent")          # another host can't report it
     assert not store.set_message_status(mid, "laptop", "delivered")    # only sent / failed come from a collector
     assert store.set_message_status(mid, "laptop", "sent") and store.outbox("laptop") == []
@@ -95,6 +97,90 @@ def test_api_send_refuses_what_it_cant_deliver(tmp_path):
     assert c.post(st, headers=H, json={"host_id": "devbox", "status": "sent"}).status_code == 409
     assert c.post(st, headers=H, json={"host_id": "laptop", "status": "sent"}).json() == {"ok": True}
     assert c.post(f"/v1/messages/{mid}/cancel", headers=H).status_code == 409
+
+
+def test_api_takes_an_origin_and_refuses_one_that_isnt(tmp_path):
+    """A phone app relaying the operator's own message says who sent it; the hub only ever stores the shape a
+    header can carry, and never alongside an agent's from_key (that message isn't the operator's)."""
+    store = Store(tmp_path / "hub.db")
+    _session(store)
+    _session(store, "laptop/claude/s2")
+    c = TestClient(Hub(store, token="t").app())
+    url = f"/v1/sessions/{KEY}/messages"
+    for bad in ("bridge", "alice @bridge/phone-1", "alice@bridge/phone 1", "alice@@bridge", "alice@bridge/p/1", 7,
+                "x" * 97):
+        r = c.post(url, headers=H, json={"body": "go", "origin": bad})
+        assert r.status_code == 400 and r.json()["error"].startswith("origin must be name@app"), (bad, r.json())
+    r = c.post(url, headers=H, json={"body": "go", "origin": "alice@bridge", "from_key": "laptop/claude/s2"})
+    assert r.status_code == 400 and r.json()["error"] == "origin is for operator messages; an agent's message has from_key"
+    for origin in ("alice@bridge/phone-1", "alice@bridge"):
+        mid = c.post(url, headers=H, json={"body": "go", "origin": origin}).json()["id"]
+        assert by_id(mid, store)["origin"] == origin
+    assert store.messages(KEY)[-1]["origin"] == "alice@bridge"          # session detail carries it too
+    store.upsert_session({"key": "devbox/claude/s3", "host_id": "devbox", "harness": "claude", "session_id": "s3",
+                          "title": "T", "cwd": "/r", "repo_root": "/r", "repo_remote": "https://x/o/ctxswitch",
+                          "git_branch": "main", "last_activity": NOW})
+    ws = "o/ctxswitch@main"
+    assert c.post("/v1/workstreams/messages", headers=H,
+                  json={"workstream": ws, "body": "go", "origin": "alice@ bridge"}).status_code == 400
+    c.post("/v1/workstreams/messages", headers=H,
+           json={"workstream": ws, "body": "go", "origin": "alice@bridge/phone-1"})
+    assert [m["origin"] for m in store.workstream_messages(ws)] == ["alice@bridge/phone-1"]   # unbound until taken
+
+
+def test_an_origin_survives_the_store_and_marks_the_turn(tmp_path):
+    store = Store(tmp_path / "hub.db")
+    _session(store)
+    mid = store.add_message(KEY, "ship it", "laptop", origin="alice@bridge/phone-1")
+    assert store.outbox("laptop")[0]["origin"] == "alice@bridge/phone-1"
+    store.set_message_status(mid, "laptop", "sent")
+    store.upsert_turns(KEY, [_turn(0, inject.origin_header("alice@bridge/phone-1") + "ship it")], None)
+    t = store.session(KEY, turns=1)["turns"][-1]
+    # still the operator's own turn, from the bridge: the recap and ledger may say so, the origin stays human
+    assert (t["user_text"], t["user_origin"], t["via"], t["origin"]) == ("ship it", "human", "ctx", "alice@bridge/phone-1")
+    s = store.session(KEY)
+    assert f"- #0 you, relayed by alice@bridge/phone-1: ship it" in build_prompt(s)
+
+
+def test_an_older_database_gains_the_origin_column(tmp_path):
+    path = tmp_path / "old.db"
+    Store(path).db.execute("ALTER TABLE messages DROP COLUMN origin")    # a db written before a bridge could send one
+    store = Store(path)
+    assert "origin" in {r[1] for r in store.db.execute("PRAGMA table_info(messages)")}
+    _session(store)
+    mid = store.add_message(KEY, "push main", "laptop", origin="alice@bridge")
+    store.set_message_status(mid, "laptop", "sent")
+    store.upsert_turns(KEY, [_turn(0, inject.origin_header("alice@bridge") + "push main")], None)
+    assert store.messages(KEY)[0]["origin"] == "alice@bridge"
+    assert store.session(KEY, turns=1)["turns"][-1]["origin"] == "alice@bridge"
+
+
+def test_a_bridged_message_is_headed_with_where_it_came_from():
+    at = inject.origin_header("alice@bridge/phone-1")
+    assert at == "Message from alice@bridge/phone-1 (sent with ctxswitch):\n\n"
+    for harness in ("claude", "agy"):
+        assert deliver.message_text("go", harness, origin="alice@bridge/phone-1") == at + "go"
+        assert deliver.message_text("go", harness, from_key="devbox/pi/p1", origin="alice@bridge") != at + "go"
+    assert deliver.message_text("go", "pi", origin="alice@bridge") == "go"     # pi would read any head as a prompt
+    assert deliver.message_text("go", "claude") == deliver.HEADER + "go"       # the operator's own, unchanged
+    assert deliver.message_text("go", "agy", from_key="devbox/pi/p1") == deliver.agent_header("devbox/pi/p1", None, "agy") + "go"
+    assert json.loads(deliver.line("claude", "s1", "go", 7, origin="alice@bridge"))["message"]["content"] == \
+        inject.origin_header("alice@bridge") + "go"
+
+
+def test_a_sender_label_names_a_bridge_and_otherwise_says_nothing(tmp_path):
+    """`ctx show` and the board's thread both print this label (tui/app.py: fmt.sender)."""
+    assert fmt.sender({"body": "x"}) == ""
+    assert fmt.sender({"origin": "alice@bridge/phone-1"}) == "you (via alice@bridge/phone-1) "
+    assert fmt.sender({"from_key": "devbox/claude/z9"}) == "from devbox/claude/z9: "
+    assert fmt.sender({"from_key": "devbox/claude/z9", "origin": "alice@bridge"}) == "from devbox/claude/z9: "
+    store = Store(tmp_path / "hub.db")
+    _session(store)
+    store.add_message(KEY, "ship it", "laptop", origin="alice@bridge/phone-1")
+    lines = fmt.show_lines(store.session(KEY), 1)
+    assert any("you (via alice@bridge/phone-1) ship it" in l for l in lines)
+    store.add_message(KEY, "and push", "laptop")                     # one typed on the board: no label at all
+    assert not any("you (via" in l for l in fmt.show_lines(store.session(KEY), 1) if "and push" in l)
 
 
 async def test_outbox_long_poll_wakes_when_a_message_is_queued(tmp_path):
@@ -188,6 +274,9 @@ async def test_collector_delivers_once_and_only_to_its_own_live_sockets(tmp_path
         assert len(await cs.got(2)) == 1                                  # ... but the session got it once
         assert await col.deliver_one(client, {"id": 2, "key": "laptop/pi/p1", "body": "do x"})
         assert ps.lines[0]["message"]["content"] == "do x" and hub.reports[-1][1]["status"] == "sent"
+        assert await col.deliver_one(client, {"id": 5, "key": KEY, "body": "from the phone", "origin": "alice@bridge/phone-1"})
+        assert [l["message"]["content"] for l in await cs.got(2)] == [deliver.HEADER + "hello",
+                                                                      inject.origin_header("alice@bridge/phone-1") + "from the phone"]
 
 
 @needs_unix

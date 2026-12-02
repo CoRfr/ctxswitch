@@ -176,8 +176,11 @@ def replied(t: dict) -> str:
 
 
 def sender(m: dict) -> str:
-    """"from <session>: " for another agent's message; yours need no label."""
-    return f"from {m['from_key']}: " if m.get("from_key") else ""
+    """"from <session>: " for another agent's message, "you (via …)" for one relayed from elsewhere, e.g. a phone
+    app; a plain one of yours needs no label."""
+    if m.get("from_key"):
+        return f"from {m['from_key']}: "
+    return f"you (via {m['origin']}) " if m.get("origin") else ""
 
 
 def money(x: float | None) -> str:

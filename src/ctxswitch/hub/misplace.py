@@ -21,6 +21,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from ctxswitch.common import inject
+
 PROMPT_CHARS = 4000                                   # a misplaced row keeps this much of the prompt
 MIN_TERMS = 4                                         # prompt terms needed before an answer means anything
 MIN_SCORE = 2.0                                       # an other session's score to call it at all
@@ -63,9 +65,9 @@ are any latest ready status
 """.split())
 
 
-# A prompt that arrived through ctxswitch isn't the operator typing: ctx delivered it. collector/deliver.py's
-# HEADER and agent_header's first line, kept here so the hook and the tracker skip it the same way.
-HEADERS = ("Message from the operator (sent with ctxswitch):", "Message from another agent session")
+# A prompt that arrived through ctxswitch isn't the operator typing: ctx delivered it. The heads collector/deliver.py
+# writes are in common/inject.py (the same module ctx-hook matches on), so the hook and the tracker skip it alike:
+# the operator's own, one relayed from a phone app (which names who sent it), or a peer session's first line.
 MIN_WORDS = 4                                         # words a prompt needs before a check means anything
 
 
@@ -73,7 +75,8 @@ def skip(prompt: str) -> bool:
     """True when nothing should be asked about this prompt: a slash command the harness runs itself, a message ctx
     delivered rather than typed, or too few words to say which work it is about."""
     text = (prompt or "").strip()
-    return (not text or text.startswith("/") or text.startswith(HEADERS)
+    return (not text or text.startswith("/") or bool(inject.OPERATOR_HEAD.match(text))
+            or text.startswith(inject.AGENT_HEAD)
             or text.startswith("<")            # <bash-stdout>, <command-name>, <task-notification>: not typed words
             or len(text.split()) < MIN_WORDS)
 

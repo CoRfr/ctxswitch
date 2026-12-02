@@ -8,11 +8,14 @@
   POST /v1/sessions/{key}/viewed   {at}
   GET  /v1/sessions/{key}/brief    {text: resume briefing or null}  (hub/brief.py)
   POST /v1/sessions/{key}/ledger/{id}/retire   operator retires a ledger row (e.g. an instruction that no longer holds)
-  POST /v1/sessions/{key}/messages   {body, from_host, answers, from_key} -> {id}   queue a message for a session (live
-                                     or not); answers = ref of the open plain-text ask it replies to (a quick-reply);
-                                     from_key = the agent session sending it (none: the operator)
-  POST /v1/workstreams/messages      {workstream, body, from_host} -> {id}   for whichever session is (or next is) live
-                                     on that repo + branch, any host
+  POST /v1/sessions/{key}/messages   {body, from_host, answers, from_key, origin} -> {id}   queue a message for a
+                                     session (live or not); answers = ref of the open plain-text ask it replies to (a
+                                     quick-reply); from_key = the agent session sending it (none: the operator);
+                                     origin = name@app[/device] when a service relays the operator's own message (a
+                                     phone app) — a claim by whoever holds the hub token, no extra auth, and never
+                                     with from_key
+  POST /v1/workstreams/messages      {workstream, body, from_host, origin} -> {id}   for whichever session is (or next
+                                     is) live on that repo + branch, any host
   POST /v1/messages/{id}/cancel      a queued message only
   GET  /v1/outbox?host=&wait=25&agents=1   collector long-poll: queued messages for that host's live sessions (agents'
                                      messages only with agents=1, and only once that sender's earlier ones to the same
@@ -50,6 +53,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from ctxswitch.common import inject
 from ctxswitch.hub import misplace
 from ctxswitch.hub.brief import brief
 from ctxswitch.hub.hooks import HookApplier
@@ -62,6 +66,20 @@ MAX_BODY = 20000                                     # characters in one message
 OUTBOX_WAIT = 25.0                                   # seconds a collector's long-poll may hang
 SPEND_DEFAULT_DAYS = 1                               # /v1/spend with no "from"
 LOCAL_HARNESSES = ("claude", "pi")                   # a session of these can have run on SAINT, so ask SAINT
+
+
+def _origin(body: dict) -> tuple[str | None, JSONResponse | None]:
+    """The ``origin`` a message arrives with, and the answer to send instead when it isn't one: a service relaying
+    the operator's own message (a phone app) names itself ``name@app[/device]``. Nothing checks that claim beyond the
+    hub token — the holder of it already posts messages as the operator — it only says where a message came from."""
+    origin = body.get("origin")
+    if origin is None:
+        return None, None
+    if (why := inject.origin_error(origin)) is not None:
+        return None, JSONResponse({"error": why}, 400)
+    if body.get("from_key") is not None:
+        return None, JSONResponse({"error": "origin is for operator messages; an agent's message has from_key"}, 400)
+    return origin, None
 
 
 class Hub:
@@ -315,7 +333,10 @@ class Hub:
             return JSONResponse({"error": f"message longer than {MAX_BODY} characters"}, 400)
         if not isinstance(ws, str) or not self.store.has_workstream(ws):
             return JSONResponse({"error": f"no session works on {ws!r}"}, 404)
-        mid = self.store.add_workstream_message(ws, text, body.get("from_host"))
+        origin, bad = _origin(body)
+        if bad:
+            return bad
+        mid = self.store.add_workstream_message(ws, text, body.get("from_host"), origin)
         self._notify()
         return JSONResponse({"id": mid})
 
@@ -334,6 +355,9 @@ class Hub:
         if s["harness"] in NOT_DELIVERABLE:
             return JSONResponse({"error": f"can't deliver to {s['harness']} sessions"}, 400)
         ref, sender = body.get("answers"), body.get("from_key")
+        origin, bad = _origin(body)
+        if bad:
+            return bad
         if sender is not None:
             if not isinstance(sender, str) or self.store.session(sender, turns=0) is None:
                 return JSONResponse({"error": f"no session {sender!r} to send from"}, 400)
@@ -350,7 +374,7 @@ class Hub:
                 return JSONResponse({"error": "that question is already answered, an answer is on its way, or it isn't this session's"}, 409)
             if ask["kind"] not in REPLYABLE:
                 return JSONResponse({"error": f"a {ask['kind']} ask is a dialog in the session: answer it there"}, 400)
-        mid = self.store.add_message(key, text, body.get("from_host"), ref, sender)
+        mid = self.store.add_message(key, text, body.get("from_host"), ref, sender, origin)
         self._notify()
         return JSONResponse({"id": mid})
 

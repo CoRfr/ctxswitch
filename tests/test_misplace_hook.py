@@ -18,6 +18,7 @@ from ctxswitch.common.config import Config
 from ctxswitch.common.schema import session_key
 
 PEER_HEADER = agent_header("devbox/claude/deadbeef", "pool switch", "claude")
+BRIDGED_HEADER = "Message from alice@bridge/phone-1 (sent with ctxswitch):\n\n"    # a phone app relaying the operator
 PROMPT = "rename the hub's metrics endpoint to /v1/samples and update the board"
 OTHER = {"verdict": "other", "id": 7, "target_key": "devbox/claude/aaaa1111", "target_title": "hub endpoint rename",
          "target_where": "devbox · ctxswitch@main", "why": "names the hub's metrics endpoint"}
@@ -343,11 +344,22 @@ def test_no_hub_at_all_is_silence(conf, capsys, monkeypatch):
 @pytest.mark.parametrize("prompt", ["/compact",
                                     OPERATOR_HEADER + "please rename the hub's metrics endpoint to /v1/samples",
                                     PEER_HEADER + "please rename the hub's metrics endpoint to /v1/samples",
+                                    BRIDGED_HEADER + "please rename the hub's metrics endpoint to /v1/samples",
                                     "yes do it", "", "   "])
 def test_skips_never_ask_the_hub(conf, prompt):
     hub = FakeHub(OTHER)
     assert hook.prompt_check(_ev(prompt), cfg=Cfg(), client=hub, path=conf.path) is None
     assert hub.checks == [] and _silent(conf.path)
+
+
+def test_a_prompt_that_only_looks_like_a_bridged_head_is_checked(conf):
+    """A message relayed from a phone app is still ctx's own delivery, but only the head the hub accepts counts:
+    words that merely start like one are the operator typing."""
+    hub = FakeHub(OTHER)
+    for p in ("Message from the ops team about " + PROMPT, "Message from alice@bridge: " + PROMPT,
+              "Message from alice@bridge/phone 1 (sent with ctxswitch): " + PROMPT):
+        assert hook.prompt_check(_ev(p), cfg=Cfg(), client=hub, path=conf.path) == REASON, p
+    assert len(hub.checks) == 3
 
 
 @pytest.mark.parametrize("ev", [{"hook_event_name": "Stop", "session_id": "s1", "prompt": PROMPT},

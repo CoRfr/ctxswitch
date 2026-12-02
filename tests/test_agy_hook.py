@@ -9,6 +9,8 @@ import time
 import pytest
 
 from ctxswitch import hook
+from ctxswitch.collector import deliver
+from ctxswitch.common import inject
 from ctxswitch.common.config import Config
 from ctxswitch.common.schema import question_text
 
@@ -243,7 +245,9 @@ def test_any_later_model_call_never_asks_the_hub(agyhome, monkeypatch, capsys, i
 
 @pytest.mark.parametrize("prompt", ["yes do it", "/compact", "", "   ", "\n  ",
                                    "Message from the operator (sent with ctxswitch)\nrename it now",
-                                   "Message from another agent session, not from the operator\nrename it now"])
+                                   "Message from another agent session, not from the operator\nrename it now",
+                                   inject.origin_header("alice@bridge/phone-1") + "rename it now",
+                                   inject.origin_header("alice@bridge") + "rename it now"])
 def test_short_slash_and_injected_prompts_are_never_asked_about(agyhome, monkeypatch, capsys, prompt):
     hub = _hub(monkeypatch, OTHER)
     assert _run("PreInvocation", json.dumps(_ev("PreInvocation", invocationNum=0, lastUserInput=prompt)), capsys) == {}

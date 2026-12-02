@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import httpx
 from starlette.testclient import TestClient
 
+from ctxswitch.common import inject
 from ctxswitch.common.config import SeatConfig
 from ctxswitch.hub import misplace
 from ctxswitch.hub.api import Hub
@@ -95,9 +96,22 @@ def test_slash_commands_and_ctxswitch_headers_are_skipped_everywhere():
     for p in ("/model sonnet", "/model sonnet and zephyr dmp west build", "", "   ",
               "Message from the operator (sent with ctxswitch):\n\nzephyr dmp west build now",
               "Message from another agent session, not from the operator (sent with ctxswitch).\nFrom: x",
+              inject.origin_header("alice@bridge/phone-1") + "zephyr dmp west build now",
+              inject.origin_header("alice@bridge") + "zephyr dmp west build now",
               "zephyr dmp west"):
         assert misplace.skip(p), p
     assert not misplace.skip(ZEPHYR)
+
+
+def test_a_header_that_names_nothing_ctx_delivered_is_still_checked():
+    """The bridged head has to say who sent it in the shape the hub accepts: a prompt that merely opens with
+    "Message from x" is the operator typing, and misplace must keep guarding it."""
+    for p in ("Message from the ops team about the zephyr dmp west build",
+              "Message from alice@bridge: build zephyr dmp west now",
+              "Message from alice@bridge/phone 1 (sent with ctxswitch): zephyr dmp west build now",
+              "Message from  (sent with ctxswitch): zephyr dmp west build now",
+              "msg from alice@bridge (sent with ctxswitch): zephyr dmp west build now"):
+        assert not misplace.skip(p + " please"), (p, misplace.skip(p + " please"))
 
 
 def test_two_candidates_that_match_equally_go_to_the_more_recent_one():
@@ -352,6 +366,7 @@ async def test_the_tracker_asks_about_nothing_the_hook_already_answered(tmp_path
     for n, turn in enumerate((_turn(user="/model sonnet and zephyr dmp west build now"),
                               _turn(user="Message from the operator (sent with ctxswitch):\n\nzephyr dmp west build now"),
                               _turn(user="Message from another agent session, not from the operator (sent with ctxswitch).\nFrom: x"),
+                              _turn(user=inject.origin_header("alice@bridge/phone-1") + "zephyr dmp west build now"),
                               _turn(user="ship it"), _turn(user="carry on", origin="task"))):
         seat = Seat()
         store, ex = _tracker(tmp_path, seat, turn, name=f"s{n}.db")
@@ -521,6 +536,9 @@ async def test_only_recent_typed_prompts_of_live_sessions_are_checked_as_they_la
     store.upsert_turns(KEY, [], {**_fresh(user="Message from the operator (sent with ctxswitch):\n\nship the sdk now"),
                                  "complete": False})
     assert await ex.fit_fresh() == 0                               # delivered, not typed
+    store.upsert_turns(KEY, [], {**_fresh(user=inject.origin_header("alice@bridge/phone-1") + "ship the sdk now"),
+                                 "complete": False})
+    assert await ex.fit_fresh() == 0                               # delivered through a bridge, still not typed
     store.upsert_turns(KEY, [], {**_fresh(user="please check the sdk release notes for the zephyr build", origin="peer"),
                                  "complete": False})
     assert await ex.fit_fresh() == 0                               # another agent's message

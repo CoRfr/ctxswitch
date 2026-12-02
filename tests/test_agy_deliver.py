@@ -9,6 +9,7 @@ import pytest
 from test_messages import Hub2, _collector
 
 from ctxswitch.collector import deliver
+from ctxswitch.common import inject
 from ctxswitch.common.schema import Liveness
 from ctxswitch.hub.store import Store
 
@@ -140,6 +141,18 @@ async def test_two_messages_keep_their_order_in_one_file(tmp_path):
     assert await deliver.deliver_agy(Liveness(KEY, "busy"), SID, "third", 3, from_key="devbox/pi/p1",
                                      from_title="api work", run=Cmd(), inbox_dir=inbox) is None
     assert json.loads(p.read_text().splitlines()[-1])["text"] == deliver.agent_header("devbox/pi/p1", "api work", "agy") + "third"
+
+
+async def test_a_bridged_message_is_pasted_or_queued_with_its_origin(tmp_path):
+    """agy takes the head into its pane like any operator message; the origin names who relayed it."""
+    inbox, at = tmp_path / "inbox", inject.origin_header("alice@bridge/phone-1")
+    run = Cmd()
+    assert await deliver.deliver_agy(Liveness(KEY, "idle", pid=99, tmux_at=AT), SID, "go", 8, run=run,
+                                     inbox_dir=inbox, origin="alice@bridge/phone-1") is None
+    assert run.calls[2][1].get("input") == at + "go"
+    assert await deliver.deliver_agy(Liveness(KEY, "busy"), SID, "go", 9, run=Cmd(),
+                                     inbox_dir=inbox, origin="alice@bridge/phone-1") is None
+    assert json.loads((inbox / f"{SID}.jsonl").read_text().splitlines()[-1])["text"] == at + "go"
 
 
 async def test_an_inbox_that_cant_be_written_is_the_only_failure(tmp_path):
