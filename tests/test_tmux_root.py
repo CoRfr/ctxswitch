@@ -18,7 +18,8 @@ import pytest
 
 from ctxswitch.client import cli, tmux
 
-REAL_STAT = os.stat        # the real one, captured before any test stubs it: the stubs delegate to it
+REAL_STAT = os.stat        # the real ones, captured before any test stubs them: the stubs delegate to these
+REAL_EXPANDUSER = os.path.expanduser
 
 
 class Executed(Exception):
@@ -33,7 +34,8 @@ def home_owned_by(monkeypatch, tmp_path, uid):
     """``$HOME`` owned by ``uid``, answered for exactly that one path: everything else — pytest's own bookkeeping
     included — goes to the real ``os.stat``, so a stub here can't outlive the assertion that needed it."""
     home = tmp_path / "operator-home"
-    monkeypatch.setattr(tmux.os.path, "expanduser", lambda p: str(home) if p == "~" else os.path.expanduser(p))
+    monkeypatch.setattr(tmux.os.path, "expanduser",
+                        lambda p: str(home) if p == "~" else REAL_EXPANDUSER(p))
     monkeypatch.setattr(tmux.os, "stat",
                         lambda p, *a, **k: types.SimpleNamespace(st_uid=uid) if str(p) == str(home) else REAL_STAT(p, *a, **k))
     return home
@@ -163,6 +165,23 @@ def test_ctx_tmux_as_root_re_executes_before_touching_tmux(monkeypatch, tmp_path
     assert env["HOME"] == "/home/alice" and env["USER"] == env["LOGNAME"] == "alice"
     assert "TMUX" not in env and "TMUX_PANE" not in env
     assert env.get("SUDO_USER") == "alice"                       # everything else carries over
+
+
+def test_a_sudo_user_the_host_has_no_account_for_refuses_instead_of_tracebacking(monkeypatch, tmp_path, capsys):
+    """SUDO_USER is just an environment variable: it can name an account that was removed, or one this box never
+    had (a container's build sets it). That must read as a refusal with a way out, not a KeyError from pwd."""
+    ctx = tmp_path / "ctx"; ctx.write_text("#!/bin/sh\nexit 0\n"); ctx.chmod(0o755)
+    monkeypatch.setattr(tmux.os.sys, "argv", [str(ctx), "tmux"])
+    monkeypatch.setattr(tmux.os.path, "abspath", lambda p: p)
+    as_root(monkeypatch, tmp_path, sudo_user="ghost")
+    monkeypatch.setattr(tmux.pwd, "getpwnam", lambda name: (_ for _ in ()).throw(KeyError(name)))
+    no_tmux_at_all(monkeypatch, tmux)
+    monkeypatch.setattr(tmux.os, "execvpe",
+                        lambda f, argv, env: (_ for _ in ()).throw(AssertionError(f"executed {argv} for no account")))
+    with pytest.raises(SystemExit) as e:
+        tmux.bootstrap("40")
+    assert "ghost is not a user on this host" in str(e.value) and "--as-root" in str(e.value)
+    assert "switching to ghost" not in capsys.readouterr().err     # nothing announced before we know it can work
 
 
 def test_the_switch_says_so_on_stderr_before_it_execs(monkeypatch, tmp_path, capsys):

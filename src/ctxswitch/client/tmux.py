@@ -920,15 +920,19 @@ def bootstrap(width: str | None = None, restart: bool = False, as_root: bool = F
     """
     user = board_user(os.geteuid(), os.environ, _home_owner_uid(), as_root)
     if user:
+        ctx_path = os.path.abspath(os.sys.argv[0]) if os.sys.argv else "ctx"
+        try:
+            pw = pwd.getpwnam(user)                             # a SUDO_USER naming an account this box has removed
+        except KeyError:
+            raise SystemExit(f"ctx tmux: {user} is not a user on this host, so the board cannot run as them; "
+                             f"run `ctx tmux` as your own user, or with `--as-root` if you mean it")
         print(f"ctx tmux: running as root — switching to {user} so the board and its agents run as the operator",
               file=sys.stderr)
-        ctx_path = os.path.abspath(os.sys.argv[0]) if os.sys.argv else "ctx"
-        pw = pwd.getpwnam(user)
         env = dict(os.environ, HOME=pw.pw_dir, USER=user, LOGNAME=user)
         # the operator's board lives in a different tmux server from root's, so this session isn't theirs to join
         env.pop("TMUX", None); env.pop("TMUX_PANE", None)
         # which looked up here, not in reexec_argv's default, so it goes through the shutil the tests patch
-        argv = reexec_argv(user, ctx_path, reexec_args(sys.argv[1:]), which=shutil.which)
+        argv = reexec_argv(user, ctx_path, reexec_args(os.sys.argv[1:]), which=shutil.which)
         try:
             os.execvpe(argv[0], argv, env)          # a root-only ctx path or a box with neither helper: say which
         except OSError as e:
