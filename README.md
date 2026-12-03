@@ -158,6 +158,10 @@ right**. Every agent session lives in its own tmux window behind the scenes, and
 you pick into the left pane. Nothing is killed when you switch, and everything keeps running if your terminal
 closes. `ctx tmux` brings it all back.
 
+The board and every agent it starts run as you: `ctx tmux` started as root switches to your login first (`SUDO_USER`,
+else the owner of `$HOME`) and says so, or refuses when there's no such user to switch to, since a root board means
+agents reading root's ssh and writing root-owned files. `ctx tmux --as-root` runs it as root anyway.
+
 Move focus between the panes with tmux's prefix + arrow (or the mouse, if tmux mouse mode is on).
 
 ## 3. Reading the board
@@ -673,7 +677,7 @@ pop-up when an agent finishes its turn as well. Outside tmux the TUI shows its o
 | `ctx attention [--all]` | what needs you, oldest wait first |
 | `ctx hosts` | collectors the hub knows, and when each last checked in |
 | `ctx tui [--host H \| --all]` | the board without tmux |
-| `ctx tmux [--width N\|N%] [--restart]` | the manager (`--width` also becomes the remembered width). Joining an existing one puts the board back if its pane is gone (the agents never go with it); `--restart` restarts the board in place, e.g. after an update. Inside the ctx session it never splits the window you're in |
+| `ctx tmux [--width N\|N%] [--restart] [--as-root]` | the manager (`--width` also becomes the remembered width). Joining an existing one puts the board back if its pane is gone (the agents never go with it); `--restart` restarts the board in place, e.g. after an update. Inside the ctx session it never splits the window you're in. Started as root it switches to the operator first (`SUDO_USER`, else the owner of `$HOME`) so the board and its agents get their ssh, files and units; `--as-root` runs it as root anyway |
 | `ctx search <words> [--kind K,K] [--host H] [--limit N]` | every session's decisions (answered questions too), instructions, agent claims and your own prompts that contain all the words, newest first; kinds `decision`, `instruction`, `claim`, `prompt` |
 | `ctx install [--claude --pi --collector --mcp] [--hub URL --token T] [--dry-run]` | wire this machine up (above) |
 | `ctx uninstall [--claude --pi --collector --mcp]` | undo it (the collector and MCP only when named) |

@@ -11,6 +11,7 @@ session's window closes. The TUI pane carries ``@ctx_role=tui`` so the viewer wi
 from __future__ import annotations
 
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -843,14 +845,86 @@ def ensure_board(width: str, ctx_cmd: str, restart: bool = False) -> str:
     return "board put back on the right of the viewer window"
 
 
-def bootstrap(width: str | None = None, restart: bool = False) -> str:
+def board_user(euid: int, env: Mapping[str, str], home_owner_uid: int, as_root: bool,
+               uid_name: Callable[[int], str] = lambda u: pwd.getpwuid(u).pw_name) -> str | None:
+    """The login to run the board as when `ctx tmux` was started by root, or None when there's nothing to do (not
+    root, or root is meant). The name comes from ``SUDO_USER`` where sudo set it, else from whoever owns $HOME —
+    that home is the one whose ssh config, keys and files the board and its agents need to see. With neither,
+    there's no operator to switch to and the only honest answer is to refuse."""
+    if euid != 0 or as_root:
+        return None
+    sudo = env.get("SUDO_USER")
+    if sudo and sudo != "root":
+        return sudo
+    if home_owner_uid != 0:
+        return uid_name(home_owner_uid)
+    raise SystemExit("ctx tmux: running as root with no operator to switch to. The board and every agent it starts "
+                     "would run as root (root's ssh, root-owned files). Run it as your own user, or "
+                     "`ctx tmux --as-root` if you mean it.")
+
+
+def reexec_argv(user: str, ctx_path: str, args: Sequence[str], which=shutil.which) -> list[str]:
+    """How to run `ctx tmux <args>` again as ``user``: ``runuser`` where the box has it (it doesn't ask for a
+    password or rewrite PATH the way sudo's secure_path does), else ``sudo -H``. The path and args go to exec as
+    their own argv entries, so nothing here needs quoting for a shell."""
+    if which("runuser"):
+        return ["runuser", "-u", user, "--", ctx_path, "tmux", *args]
+    return ["sudo", "-u", user, "-H", "--", ctx_path, "tmux", *args]
+
+
+def reexec_args(argv: Sequence[str]) -> list[str]:
+    """The `tmux` subcommand's own options, re-serialised in order for the child this switches to (the parser has
+    ``--width``, which argparse may hand over as ``--width=N``, and ``--restart``). Anything else it grows without
+    being listed here is refused rather than quietly dropped on the way to the operator. A leading ``tmux`` — the
+    subcommand as typed — is dropped, since ``reexec_argv`` puts it back."""
+    args: list[str] = []
+    rest: list[str] = []
+    argv = argv[1:] if argv[:1] == ["tmux"] else argv
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--width":
+            if i + 1 >= len(argv):
+                raise SystemExit("ctx tmux: --width needs its value to carry it over to the operator")
+            args += ["--width", argv[i + 1]]; i += 2; continue
+        if a.startswith("--width="):
+            args += ["--width", a.split("=", 1)[1]]; i += 1; continue
+        if a == "--restart":
+            args.append("--restart"); i += 1; continue
+        rest.append(a); i += 1
+    if rest:
+        raise SystemExit(f"ctx tmux: cannot pass {' '.join(rest)} over to the operator; run `ctx tmux` as them")
+    return args
+
+
+def bootstrap(width: str | None = None, restart: bool = False, as_root: bool = False) -> str:
     """`ctx tmux`: create (or join) the manager layout — viewer left, TUI right — and attach. Joining puts the board
     back if it's gone; ``restart`` restarts it on the installed code. Inside the ctx session it never splits the
     window you're in: that board wouldn't manage anything.
 
     ``width`` is a tmux size: a column count ("56") or a percentage ("18%"). Left out, it's the width you last set
     (with `ctx tmux --width` or `<` `>` on the board); giving it explicitly remembers it for the next time.
+
+    The board and every agent it starts must run as the operator, so started as root this re-executes itself as
+    them — ``SUDO_USER``, else the owner of $HOME — before it touches tmux at all. ``as_root`` runs it as root
+    anyway, for whoever means it.
     """
+    user = board_user(os.geteuid(), os.environ, os.stat(os.path.expanduser("~")).st_uid, as_root)
+    if user:
+        print(f"ctx tmux: running as root — switching to {user} so the board and its agents run as the operator",
+              file=sys.stderr)
+        ctx_path = os.path.abspath(os.sys.argv[0]) if os.sys.argv else "ctx"
+        pw = pwd.getpwnam(user)
+        env = dict(os.environ, HOME=pw.pw_dir, USER=user, LOGNAME=user)
+        # the operator's board lives in a different tmux server from root's, so this session isn't theirs to join
+        env.pop("TMUX", None); env.pop("TMUX_PANE", None)
+        # which looked up here, not in reexec_argv's default, so it goes through the shutil the tests patch
+        argv = reexec_argv(user, ctx_path, reexec_args(sys.argv[1:]), which=shutil.which)
+        try:
+            os.execvpe(argv[0], argv, env)          # a root-only ctx path or a box with neither helper: say which
+        except OSError as e:
+            raise SystemExit(f"ctx tmux: could not switch to {user} ({e}); run `ctx tmux` as them instead")
+        return ""
     if width is None:
         width = saved_width()
     else:

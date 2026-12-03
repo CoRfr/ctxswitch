@@ -293,7 +293,7 @@ def cmd_deck(a) -> int:
 
 def cmd_tmux(a) -> int:
     from ctxswitch.client import tmux
-    print(tmux.bootstrap(a.width, a.restart))
+    print(tmux.bootstrap(a.width, a.restart, a.as_root))
     return 0
 
 
@@ -364,6 +364,7 @@ def main(argv=None) -> None:
     p = sub.add_parser("tmux"); p.set_defaults(fn=cmd_tmux)
     p.add_argument("--width", default=None, help="board width: columns or percent (default: the last one you set with < > or --width, else 60)")
     p.add_argument("--restart", action="store_true", help="restart the board (e.g. after an update); agents keep running")
+    p.add_argument("--as-root", action="store_true", help="run the board as root anyway (agents inherit root's ssh, files and units)")
     p = sub.add_parser("tmux-exit", help="(internal) run by agent windows when the agent exits"); p.set_defaults(fn=cmd_tmux_exit)
     p.add_argument("--rc", type=int, default=0); p.add_argument("--started", type=float)
     p = sub.add_parser("shell", help="a bash whose commands show on the board (started by n → shell)"); p.set_defaults(fn=cmd_shell)
