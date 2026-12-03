@@ -845,6 +845,15 @@ def ensure_board(width: str, ctx_cmd: str, restart: bool = False) -> str:
     return "board put back on the right of the viewer window"
 
 
+def _home_owner_uid() -> int:
+    """Whoever owns ``$HOME``, or 0 when that can't be read (HOME unset, a home this user can't stat). Asked of
+    every run, not only root's, so a home that won't answer must never stop a board that was started normally."""
+    try:
+        return os.stat(os.path.expanduser("~")).st_uid
+    except OSError:
+        return 0
+
+
 def board_user(euid: int, env: Mapping[str, str], home_owner_uid: int, as_root: bool,
                uid_name: Callable[[int], str] = lambda u: pwd.getpwuid(u).pw_name) -> str | None:
     """The login to run the board as when `ctx tmux` was started by root, or None when there's nothing to do (not
@@ -909,7 +918,7 @@ def bootstrap(width: str | None = None, restart: bool = False, as_root: bool = F
     them — ``SUDO_USER``, else the owner of $HOME — before it touches tmux at all. ``as_root`` runs it as root
     anyway, for whoever means it.
     """
-    user = board_user(os.geteuid(), os.environ, os.stat(os.path.expanduser("~")).st_uid, as_root)
+    user = board_user(os.geteuid(), os.environ, _home_owner_uid(), as_root)
     if user:
         print(f"ctx tmux: running as root — switching to {user} so the board and its agents run as the operator",
               file=sys.stderr)

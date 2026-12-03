@@ -90,6 +90,15 @@ def test_as_root_leaves_root_alone():
     assert tmux.board_user(0, {"SUDO_USER": "alice"}, 1000, True) is None
 
 
+def test_a_home_that_wont_answer_is_read_as_nobody_and_not_as_a_crash(monkeypatch, tmp_path):
+    """The owner of $HOME is asked for on every `ctx tmux`, so one that won't stat — HOME unset, or a home this
+    login can't enter — must cost nothing to an ordinary run and read as no operator to a root one."""
+    monkeypatch.setattr(tmux.os.path, "expanduser", lambda p: str(tmp_path / "no-such-home"))
+    assert tmux._home_owner_uid() == 0
+    monkeypatch.setenv("HOME", "")                               # expanduser("~") then falls to pwd, which answers
+    assert tmux._home_owner_uid() == os.getuid()
+
+
 def test_the_login_sudo_came_from_is_the_one_the_board_switches_to():
     assert tmux.board_user(0, {"SUDO_USER": "alice"}, 1000, False) == "alice"
 
