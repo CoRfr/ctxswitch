@@ -792,9 +792,12 @@ async def test_a_board_that_finds_another_one_answering_leaves_it_alone(monkeypa
         kept.append(str(a[1] if len(a) > 1 else k.get("path")))
         return None, _Writer()
     monkeypatch.setattr(tui.control.asyncio, "open_unix_connection", _someone_else)
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    sock.touch()                                        # the other board's file, there before this one starts
     async with app.run_test(size=(70, 30)) as pilot:
         await pilot.pause(1)
         assert app.control._server is None and kept == [str(sock)]   # it asked, and found a live board
+    assert sock.exists(), "a board that never bound the socket took the other board's file away on exit"
 
 
 # -- the panels, the spend screen, and the rest of the keyboard ----------------------------------------------------

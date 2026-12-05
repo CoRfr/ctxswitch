@@ -305,6 +305,8 @@ class ControlServer:
                 await srv.wait_closed()
             except Exception:                            # noqa: BLE001 - the app is going down
                 pass
+        if srv is None:                                  # never bound — a test board, or one that found another board
+            return                                       # answering: the file is that board's, not ours to take away
         try:
             self.path.unlink(missing_ok=True)
         except OSError:
