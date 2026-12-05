@@ -171,7 +171,8 @@ class SaintUsage:
     with httpx's own ``timeout`` (``SAINT_TIMEOUT_S``) as its deadline, so a Saint that stops answering costs the hub
     its freshness, never its answers: at most that long per URL, and the URLs behind it still get their turn. A fetch
     that finishes caches its value; one that fails leaves the old value alone and keeps the reason for that URL, so
-    :meth:`why` answers the question beside the number it asked about — and the next request retries.
+    :meth:`why` answers beside the number it asked about — a URL that was never asked about, or whose refresh is
+    under way or has answered, has no reason — and the next request retries.
     """
 
     def __init__(self, url: str, timeout: float = SAINT_TIMEOUT_S, ttl: float = SAINT_TTL_S, transport: Any = None):
@@ -196,6 +197,13 @@ class SaintUsage:
         f, t = self._dates(from_iso, to_iso)
         return self._get({"from": f, "to": t})
 
+    def window_why(self, from_iso: str | None, to_iso: str | None) -> str | None:
+        """Why the window :meth:`window` was asked for has no value: the reason for that URL, and no other. The dates go
+        through :meth:`_dates` the same way :meth:`window` does, so a report holding an ISO instant asks about the URL
+        that was fetched rather than a key that never was."""
+        f, t = self._dates(from_iso, to_iso)
+        return self.why({"from": f, "to": t})
+
     def session(self, sid: str) -> dict[str, Any] | None:
         return self._get({"session": sid}) if sid else None
 
@@ -208,18 +216,19 @@ class SaintUsage:
         with self._lock:
             hit = self._cache.get(key)
             if not hit or time.time() - hit[0] >= self.ttl:
-                self._queue(key)
+                self._queue(key)              # missing or stale: a refresh is owed (a closed one is owed nothing)
             return hit[1] if hit else None
 
     def _queue(self, key: Any) -> None:
         """Ask for a fetch of ``key``, waking the refresher when that is news. Under ``_lock``; does no I/O. A URL a
-        fetch is running for, or one already waiting its turn, is not queued twice."""
-        if key == self._running or key in self._queued:
+        fetch is running for, or one already waiting its turn, is not queued twice — and a closed instance is owed
+        nothing: it serves what its cache holds and fetches no more."""
+        if self._closed or key == self._running or key in self._queued:
             return
         self._queued.add(key)
-        self._wake()
+        self._wake(key)                       # the ask is the URL's own, so a start failure is recorded against it
 
-    def _wake(self) -> None:
+    def _wake(self, key: Any) -> None:
         """Start the refresher when there is work and none running, else tell the running one there is more. Under
         ``_lock``; it is a daemon thread, so nothing here joins, waits on it, or blocks."""
         if self._closed:
@@ -229,7 +238,7 @@ class SaintUsage:
                 self._refresher = t = threading.Thread(target=self._refresh, name="saint-refresher", daemon=True)
                 t.start()
             except RuntimeError as e:                   # out of threads: say why, and leave the URL queued to retry
-                self._errors[next(iter(self._queued), None)] = f"{type(e).__name__}: {e}"
+                self._errors[key] = f"{type(e).__name__}: {e}"    # the URL asked for, not whichever one is queued
         else:
             self._ready.notify()
 
@@ -244,6 +253,7 @@ class SaintUsage:
                 key = next((k for k in self._queued if k != self._running), None)
                 self._queued.discard(key)
                 self._running = key
+                self._errors.pop(key, None)             # this fetch is answering the URL now: its reason is spent
             self._fetch(key)
 
     def _fetch(self, key: Any) -> None:
@@ -282,16 +292,12 @@ class SaintUsage:
         return data if isinstance(data, dict) else {"totals": data}
 
     def why(self, params: dict[str, str]) -> str | None:
-        """The report's reason for a URL it could not get: this URL's own newest fetch failure, or the newest failure
-        there was when it had none. A reason beside the number it belongs to, so two URLs in flight can't swap reasons."""
+        """Why this URL's newest fetch failed, and nothing else: no reason stands in for a URL that was never asked
+        about. A URL whose refresh is under way or has answered has no reason — the number, fresh or stale, is what it
+        has — so a failure that has since recovered cannot print beside the value it would have replaced."""
+        key = (self.url, tuple(sorted(params.items())))
         with self._lock:
-            return self._errors.get((self.url, tuple(sorted(params.items())))) or self._newest_error()
-
-    def _newest_error(self) -> str | None:
-        """Why the newest fetch failed, whichever URL it was for: the report's "local —" reason. Under ``_lock``."""
-        for why in self._errors.values():
-            return why
-        return None
+            return self._errors.get(key)
 
     def close(self) -> None:
         """Stop the refresher (the hub app's shutdown). URLs still waiting die with it, and none is queued after."""
@@ -430,7 +436,7 @@ def _local(saint: SaintUsage | None, frm: str, to: str, price_as: str, table: di
         return out
     data = saint.window(frm, to)
     if data is None:
-        out["error"] = saint.why({"from": frm, "to": to})        # this URL's reason, not whichever fetch failed last
+        out["error"] = saint.window_why(frm, to)                 # this URL's own reason, not another window's
         return out
     totals = data.get("totals") or data                  # {"totals": {...}} or the totals themselves
     out["source"] = "saint"
