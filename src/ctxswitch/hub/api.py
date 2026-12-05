@@ -464,6 +464,9 @@ class Hub:
         finally:
             for t in self._tasks:
                 t.cancel()
+            with contextlib.suppress(Exception):
+                if self.saint is not None:
+                    self.saint.close()                   # the SAINT fetch pool belongs to the app's lifetime
 
     def app(self) -> Starlette:
         return Starlette(lifespan=self._lifespan, routes=[

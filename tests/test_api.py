@@ -1,5 +1,9 @@
+import time
+
+import httpx
 from starlette.testclient import TestClient
 
+from ctxswitch.hub import spend as S
 from ctxswitch.hub.api import Hub
 from ctxswitch.hub.store import Store
 
@@ -43,3 +47,39 @@ def test_ingest_query_attention_viewed_and_auth(tmp_path):
     with c.websocket_connect("/v1/ws?token=s3cret") as ws:
         first = ws.receive_json()
         assert first["change"] == hub.store.change
+
+
+def test_health_and_a_session_answer_while_SAINT_is_blocked(tmp_path):
+    """A request never performs network I/O to SAINT: with SAINT's answer held up, /v1/health and a session detail
+    answer within 200 ms (the session without its local numbers), and the fetch is left running off the loop."""
+    store = Store(tmp_path / "h.db")
+    store.upsert_session(META)
+    store.upsert_turns(META["key"], [TURN], None)
+    calls: list = []
+
+    class HeldUp:
+        """An httpx transport that never answers: what a 6 s SAINT looks like from the hub's event loop."""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def handle_request(self, request):
+            calls.append(dict(request.url.params))
+            time.sleep(30)
+            return httpx.Response(200, json={})
+
+    hub = Hub(store, token="s3cret", saint=S.SaintUsage("http://saint.local:4000/usage/v1", transport=HeldUp()))
+    c = TestClient(hub.app(), headers={"Authorization": "Bearer s3cret"})
+    for path in ("/v1/health", f"/v1/sessions/{META['key']}"):
+        t0 = time.monotonic()
+        assert c.get(path).status_code == 200 and time.monotonic() - t0 < 0.2, path
+    one = c.get(f"/v1/sessions/{META['key']}").json()
+    assert one["spend"]["local"] is None                                   # served without local spend
+    deadline = time.monotonic() + 2
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls, "SAINT was never asked in the background"
+    hub.saint.close()
