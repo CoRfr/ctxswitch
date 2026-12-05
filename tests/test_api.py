@@ -1,3 +1,4 @@
+import threading
 import time
 
 import httpx
@@ -7,7 +8,10 @@ from ctxswitch.hub import spend as S
 from ctxswitch.hub.api import Hub
 from ctxswitch.hub.store import Store
 
+SAINT_URL = "http://saint.local:4000/usage/v1"
+
 META = {"key": "devbox/pi/p1", "host_id": "devbox", "harness": "pi", "session_id": "p1", "title": "pi thing", "cwd": "/r",
+        "profile": "saint",
         "repo_root": "/r", "repo_remote": "", "git_branch": "main", "started_at": "2026-10-28T10:00:00Z", "last_activity": "2026-10-28T10:00:00Z"}
 TURN = {"idx": 0, "started_at": "2026-10-28T10:00:00Z", "ended_at": "2026-10-28T10:00:09Z", "user_text": "hi", "user_origin": "human",
         "assistant_text": "Which one?", "tally": {"edits": 0, "bash": 0, "reads": 0, "agents": 0, "other": 0, "errors": 0},
@@ -50,15 +54,16 @@ def test_ingest_query_attention_viewed_and_auth(tmp_path):
 
 
 def test_health_and_a_session_answer_while_SAINT_is_blocked(tmp_path):
-    """A request never performs network I/O to SAINT: with SAINT's answer held up, /v1/health and a session detail
-    answer within 200 ms (the session without its local numbers), and the fetch is left running off the loop."""
+    """SAINT's answer arrives only when this test lets it: /v1/health and a session detail answer at once (the session
+    without its local numbers), the fetch left behind runs off the hub's event loop — the loop still takes another
+    request while it runs — and nothing is left running when the test ends."""
     store = Store(tmp_path / "h.db")
     store.upsert_session(META)
     store.upsert_turns(META["key"], [TURN], None)
-    calls: list = []
+    calls, held = [], threading.Event()
 
     class HeldUp:
-        """An httpx transport that never answers: what a 6 s SAINT looks like from the hub's event loop."""
+        """An httpx transport that holds every answer until ``held`` is set: what a 6 s SAINT looks like from here."""
 
         def __enter__(self):
             return self
@@ -68,18 +73,23 @@ def test_health_and_a_session_answer_while_SAINT_is_blocked(tmp_path):
 
         def handle_request(self, request):
             calls.append(dict(request.url.params))
-            time.sleep(30)
-            return httpx.Response(200, json={})
+            held.wait(5)
+            return httpx.Response(200, json={"totals": {"energy_cost_usd": 0.5, "tokens": {"input": 10}}})
 
-    hub = Hub(store, token="s3cret", saint=S.SaintUsage("http://saint.local:4000/usage/v1", transport=HeldUp()))
+    hub = Hub(store, token="s3cret", saint=S.SaintUsage(SAINT_URL, transport=HeldUp()))
     c = TestClient(hub.app(), headers={"Authorization": "Bearer s3cret"})
     for path in ("/v1/health", f"/v1/sessions/{META['key']}"):
         t0 = time.monotonic()
         assert c.get(path).status_code == 200 and time.monotonic() - t0 < 0.2, path
     one = c.get(f"/v1/sessions/{META['key']}").json()
-    assert one["spend"]["local"] is None                                   # served without local spend
-    deadline = time.monotonic() + 2
-    while not calls and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert calls, "SAINT was never asked in the background"
-    hub.saint.close()
+    try:
+        assert one["spend"]["local"] is None                                    # served without local spend
+        deadline = time.monotonic() + 2
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert calls, "SAINT was never asked in the background"
+        # the fetch is a worker thread's, not the event loop's: the loop still takes requests while it runs
+        assert c.get("/v1/health").status_code == 200 and not held.is_set()
+        held.set()                                                               # let the fetches answer
+    finally:
+        hub.saint.close()                                                        # never leave the threads running

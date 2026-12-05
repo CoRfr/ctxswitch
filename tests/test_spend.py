@@ -1,5 +1,6 @@
 """Spend: pricing a session's turns, SAINT's local energy, /v1/spend, and the pool-job parent links behind the jobs."""
 
+import concurrent.futures
 import threading
 import time
 
@@ -53,10 +54,14 @@ def _saint(totals=None, jobs=None):
 
 
 class _SlowTransport:
-    """An httpx transport whose answer arrives only when ``gate`` is set: what a 6 s SAINT looks like from here."""
+    """An httpx transport that holds each answer until it is released: what a 6 s SAINT looks like from here.
 
-    def __init__(self, gate, calls, body=None):
-        self.gate, self.calls, self.body = gate, calls, body or {"totals": {"energy_cost_usd": 0.7, "tokens": {"input": 10}}}
+    ``late`` makes the hold longer than a fetch's deadline, so the deadline fires while the answer is still on its way
+    — the difference between a SAINT that answers slowly and one that stops answering altogether."""
+
+    def __init__(self, gate, calls, body=None, late=False):
+        self.gate, self.calls, self.body, self.late = gate, calls, body, late
+        self.body = body or {"totals": {"energy_cost_usd": 0.7, "tokens": {"input": 10}}}
 
     def __enter__(self):
         return self
@@ -67,12 +72,25 @@ class _SlowTransport:
     def handle_request(self, request):
         self.calls.append(dict(request.url.params))
         self.gate.wait(10)
+        if self.late:
+            time.sleep(2.0)
         return httpx.Response(200, json=self.body)
 
 
-def _saint_on(gate, calls, **kw):
-    """A SaintUsage answered only once ``gate`` is set; ``calls`` counts the fetches it started."""
-    return S.SaintUsage(SAINT_URL, transport=_SlowTransport(gate, calls), **kw)
+class _NoThread:
+    """A thread that cannot be started: what a box out of threads looks like from a fetch."""
+
+    def __init__(self, **kw):
+        self.kw = kw
+
+    def start(self):
+        raise RuntimeError("can't start new thread")
+
+
+def _saint_on(gate, calls, late=False, **kw):
+    """A SaintUsage whose answers wait on ``gate`` (and, when ``late``, past any fetch's deadline); ``calls`` collects
+    what SAINT was asked for. The rest go to SaintUsage: ``timeout``, ``pool_max``, …"""
+    return S.SaintUsage(SAINT_URL, transport=_SlowTransport(gate, calls, late=late), **kw)
 
 
 def _key(s, **params):
@@ -155,46 +173,93 @@ def test_saint_usage_fills_its_cache_in_the_background_and_never_waits():
                 what="the background fetch to land in the cache")
     assert s.window("2026-01-02T23:30:00Z", "2026-01-03T00:30:00Z")["totals"]["energy_cost_usd"] == 1.0
     assert seen == [{"from": "2026-01-02", "to": "2026-01-03"}]                       # dates, UTC, one fetch
-    assert s.session("abc") is None and s._pending                                   # a second URL: queued, not run
-    gate = threading.Event()
-    s._pool.shutdown(wait=False)                          # free the worker the queued fetch is waiting on
-    s.transport = httpx.MockTransport(handler)
-    gate.set()
-    assert s.session("abc") is None
-    _wait_until(lambda: s.session("abc") is not None, what="the queued fetch to land")
+    assert s.session("abc") is None                                                 # a second URL: fetched, not waited for
+    _wait_until(lambda: s.session("abc") is not None, what="the session's fetch to land")
     assert seen[-1] == {"session": "abc"} and s.last_error is None
     assert S.SaintUsage("").window(DAY, NEXT) is None                                 # no endpoint configured
 
 
 def test_a_blocked_fetch_does_not_block_a_call_and_the_next_one_gets_the_value():
+    """A SAINT that takes seconds costs the caller nothing: the call answers at once with what there is, the fetch runs
+    behind it, and the next call gets the number."""
     gate, calls = threading.Event(), []
-    s = _saint_on(gate, calls, timeout=0.5)
+    s = _saint_on(gate, calls, timeout=5.0)
     t0 = time.monotonic()
-    assert s.session("abc") is None and time.monotonic() - t0 < 0.05
+    assert s.session("abc") is None and time.monotonic() - t0 < 0.05      # a call never waits on the fetch
     _wait_until(lambda: calls, what="the fetch to start")
-    assert s.session("abc") is None and len(calls) == 1 and s._inflight   # one fetch, still running
-    _wait_until(lambda: s.last_error is not None, what="the fetch to time out")
-    assert s.last_error.startswith("TimeoutError:") and not s._cache       # the late answer is dropped
+    assert s.session("abc") is None and len(calls) == 1 and s._inflight   # one fetch, still running, and not waited for
+    assert s.last_error is None                                           # still going, so nothing failed yet
     gate.set()
-    assert s.session("abc") is None and len(calls) == 1                    # nothing fetched it again yet
-    _wait_until(lambda: len(calls) >= 2, what="the next request to retry it")   # (the worker frees once the
-    _wait_until(lambda: s.session("abc") is not None, what="the retry to land")  #  abandoned fetch's thread ends)
+    _wait_until(lambda: s.session("abc") is not None, what="the fetch to land")
     assert s.session("abc") == {"totals": {"energy_cost_usd": 0.7, "tokens": {"input": 10}}}
-    assert len(calls) == 2                                                             # the fresh cache answered it
+    assert len(calls) == 1 and s.last_error is None                        # the fresh cache answered it
 
 
-def test_two_calls_during_one_in_flight_refresh_start_only_one_fetch():
+def test_calls_during_one_in_flight_refresh_start_only_one_fetch_of_that_url():
+    """The same URL is never fetched twice while its fetch runs, however many calls ask for it; a different URL waits
+    its turn on the one worker rather than being fetched alongside."""
     gate, calls = threading.Event(), []
     s = _saint_on(gate, calls, pool_max=1)
-    assert s.session("abc") is None and s.session("abc") is None and s.window(DAY, NEXT) is None
+    assert s.session("abc") is None and s.session("abc") is None and s.session("abc") is None
     _wait_until(lambda: calls, what="the first fetch to start")
-    _wait_until(lambda: len(s._pending) == 2, what="the others to queue")
-    assert len(calls) == 1 and s._inflight                            # one running; the same URL is never fetched twice
+    _wait_until(lambda: len(s._inflight) == 1, what="the fetch to be running")
+    assert s.window(DAY, NEXT) is None and s._pending          # another URL: queued behind it, not fetched yet
+    assert len(calls) == 1 and s.last_error is None
     gate.set()
-    _wait_until(lambda: not s._inflight and not s._pending, what="both fetches to finish")
-    assert len(calls) == 2 and {tuple(sorted(c.items()))[0][1] for c in calls} == {"abc", DAY[:10]}
-    assert s.window(DAY, NEXT) and s.session("abc")                     # both fresh now
-    assert len(calls) == 2                                                         # no further fetches
+    _wait_until(lambda: len(calls) == 2, what="the queued URL to be fetched")
+    _wait_until(lambda: s.session("abc") is not None, what="the first fetch to land")
+    _settle(s)
+    assert calls == [{"session": "abc"}, {"from": DAY[:10], "to": NEXT[:10]}] and s.last_error is None
+
+
+def test_a_stale_value_keeps_answering_while_its_refresh_is_in_flight():
+    """The brief's shape: an expired entry gives what there is and leaves the refresh to the background, so a report
+    during a slow or failing SAINT still shows the last good number instead of a blank."""
+    gate, calls = threading.Event(), []
+    s = _saint_on(gate, calls)
+    key = _key(s, **{"from": DAY[:10], "to": NEXT[:10]})
+    s._cache[key] = (S.time.time() - s.ttl - 1, {"totals": {"energy_cost_usd": 0.4}})     # stale: a refresh is due
+    t0 = time.monotonic()
+    assert s.window(DAY, NEXT)["totals"]["energy_cost_usd"] == 0.4
+    assert time.monotonic() - t0 < 0.05                      # the stale value answered without waiting for SAINT
+    _wait_until(lambda: calls, what="the refresh to start")
+    assert s.window(DAY, NEXT)["totals"]["energy_cost_usd"] == 0.4 and s._inflight
+    gate.set()
+    _wait_until(lambda: s.window(DAY, NEXT)["totals"]["energy_cost_usd"] == 0.7, what="the refresh to land")
+
+
+def test_a_refresh_that_gives_up_keeps_the_value_it_would_have_replaced():
+    """When a fetch misses its deadline it has given up and its worker is free, and the entry it would have replaced is
+    still what the report shows — a Saint that is down costs freshness, not the number."""
+    gate, calls = threading.Event(), []
+    s = _saint_on(gate, calls, timeout=0.3, late=True)          # the answer arrives well after the deadline
+    key = _key(s, session="abc")
+    s._cache[key] = (S.time.time() - s.ttl - 1, {"totals": {"energy_cost_usd": 0.9}})
+    assert s.session("abc")["totals"]["energy_cost_usd"] == 0.9
+    _wait_until(lambda: calls, what="the refresh to start")
+    _wait_until(lambda: s.last_error is not None, what="the deadline to fire")
+    assert not s._inflight and s.last_error.startswith("TimeoutError:")
+    gate.set()
+    _settle(s)                                                  # the late answer is dropped, not cached
+    assert s.session("abc")["totals"]["energy_cost_usd"] == 0.9 and len(calls) == 1
+    s.close()
+
+
+def test_a_pool_of_one_keeps_fetching_while_SAINT_holds_its_workers():
+    """A hung SAINT must not exhaust the pool for good: each fetch ends at the deadline, its worker comes back, and the
+    URLs still queued get their turn rather than waiting on fetches that gave up."""
+    gate, calls = threading.Event(), []
+    s = _saint_on(gate, calls, pool_max=1, timeout=0.4, late=True)     # each answer misses its deadline
+    assert s.session("abc") is None and s.session("def") is None
+    _wait_until(lambda: calls, what="the first fetch to reach SAINT")
+    _wait_until(lambda: s.last_error is not None, what="the deadline to fire")
+    gate.set()
+    _wait_until(lambda: len(calls) == 2, what="the queued URL to be fetched")     # the worker was freed, not stuck
+    _wait_until(lambda: not s._inflight and not s._pending, what="both fetches to give up")   # each missed its deadline
+    assert {tuple(sorted(c.items()))[0][1] for c in calls} == {"abc", "def"}
+    assert s.session("abc") is None and s.session("def") is None and not s._cache
+    assert s.last_error.startswith("TimeoutError:")
+    s.close()
 
 
 def test_a_failing_refresh_keeps_the_previous_value_and_says_why():
@@ -209,30 +274,53 @@ def test_a_failing_refresh_keeps_the_previous_value_and_says_why():
     s._fetch(key)                                         # the first fetch fills the cache
     s.transport = httpx.MockTransport(broken)            # SAINT goes down before the ttl expires
     s._cache[key] = (S.time.time() - s.ttl - 1, s._cache[key][1])   # the entry is stale now: a refresh is due
-    s._fetch(key)
-    assert s.window(DAY, NEXT)["totals"]["energy_cost_usd"] == 0.4   # the stale value still answers
-    assert s.last_error and s.last_error.startswith("ConnectError:")
+    s.window(DAY, NEXT)                                  # what a request does: the stale value now, a refresh behind it
+    _wait_until(lambda: s.last_error is not None, what="the refresh to fail")
+    assert s.last_error.startswith("ConnectError:")
+    assert s.window(DAY, NEXT)["totals"]["energy_cost_usd"] == 0.4          # the last good number, with the reason
 
 
-def test_a_refresh_that_outlives_its_timeout_keeps_the_old_value(monkeypatch):
-    calls, started = [], threading.Event()
+def test_a_key_whose_fetch_could_not_start_is_fetched_again(monkeypatch):
+    """A fetch that cannot start the thread it runs on must not leave that URL marked as running for the life of the
+    process: the reason is recorded, the worker comes back, and the next request fetches it again."""
+    asked = []
 
-    def slow(url, params, timeout):
-        calls.append(timeout)
-        started.set()
-        time.sleep(30)
+    def handler(request):
+        asked.append(dict(request.url.params))
+        return httpx.Response(200, json={"totals": {"energy_cost_usd": 0.2}})
 
-    s = S.SaintUsage(SAINT_URL, timeout=0.3)
-    key = _key(s, **{"from": DAY[:10], "to": NEXT[:10]})
-    s._cache[key] = (S.time.time(), {"totals": {"energy_cost_usd": 0.9}})
-    monkeypatch.setattr(s, "_fetch_sync", slow)
-    t = threading.Thread(target=s._fetch, args=(key,), daemon=True)
-    t.start()
-    assert started.wait(5), "the fetch never started"
-    _wait_until(lambda: s.last_error is not None, what="the timeout to fire")
-    assert not t.is_alive(), "the fetch outlived its timeout"
-    assert calls == [0.3] and s.last_error.startswith("TimeoutError:")
-    assert s.window(DAY, NEXT)["totals"]["energy_cost_usd"] == 0.9   # the old value, not a lost one
+    monkeypatch.setattr(S.threading, "Thread", _NoThread)
+    s = S.SaintUsage(SAINT_URL, transport=httpx.MockTransport(handler))
+    assert s.session("abc") is None                                     # served without local spend
+    _wait_until(lambda: s.last_error is not None, what="the reason to be recorded")
+    assert s.last_error.startswith("RuntimeError:")
+    _wait_until(lambda: not s._inflight, what="the worker to come back")     # the key stays queued, never stranded
+
+    monkeypatch.undo()
+    s2 = S.SaintUsage(SAINT_URL, transport=httpx.MockTransport(handler))
+    assert s2.session("abc") is None
+    _wait_until(lambda: asked, what="the URL to be fetched once threads start again")
+    assert asked == [{"session": "abc"}] and s2.last_error is None
+
+
+def test_the_pool_is_made_with_the_workers_it_was_asked_for():
+    """``pool_factory`` is the seam for a pool this class does not own, so it is handed the number asked for."""
+    made, asked = [], []
+
+    def factory(max_workers):
+        made.append(max_workers)
+        return concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+
+    gate = threading.Event()
+    s = S.SaintUsage(SAINT_URL, transport=_SlowTransport(gate, asked), pool_max=3, pool_factory=factory)
+    t0 = time.monotonic()
+    assert all(s.session(k) is None for k in ("a", "b", "c", "d")) and time.monotonic() - t0 < 0.05
+    _wait_until(lambda: made == [3], what="the pool to be made with three workers")
+    _wait_until(lambda: len(s._inflight) == 3 and len(s._pending) == 1, what="three fetches running, one queued")
+    gate.set()
+    _settle(s)                                                          # the queued one waits its turn, then runs
+    assert len(asked) == 4 and s.last_error is None and len(s._cache) == 4
+    s.close()
 
 
 def test_saint_usage_reports_a_failure_as_none_with_a_reason():

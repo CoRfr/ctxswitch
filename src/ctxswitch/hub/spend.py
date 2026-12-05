@@ -25,9 +25,9 @@ from typing import Any
 
 TOKEN_TYPES = ("input", "output", "cache_read", "cache_creation")
 
-SAINT_TIMEOUT_S = 2.0                              # hard cap on one background fetch of SAINT's /usage/v1
+SAINT_TIMEOUT_S = 2.0                              # the httpx deadline on one background fetch of SAINT's /usage/v1
 SAINT_TTL_S = 60.0                                # how long a fetched value is fresh
-SAINT_POOL_MAX = 2                                # workers for those fetches: SAINT answers slow, requests must not wait
+SAINT_POOL_MAX = 2                                # fetches at once: a slow SAINT costs freshness, never requests
 
 # USD per 1M tokens, Bedrock on-demand (ccwb, 2026-10-30). Longest-prefix match, so a dated version finds its family.
 RATES: dict[str, dict[str, float]] = {
@@ -167,25 +167,26 @@ class SaintUsage:
     for ``ttl`` seconds (``SAINT_TTL_S``).
 
     The hub calls this from its request handlers, and a handler must not wait on the network: ``window`` / ``session``
-    answer from the cache at once — a missing or expired entry gives what there is, None — and leave one background
-    fetch for that URL running (never two for the same URL at once; a different URL waits its turn in a pool of
-    ``SAINT_POOL_MAX`` workers). A fetch that finishes caches its value; one that fails keeps the old value and leaves
-    the reason in ``last_error`` — the report says "local —" rather than guessing — and the next request retries.
-    The fetch runs on a pool worker thread, never on the hub's event loop, and its httpx call carries ``timeout``
-    (``SAINT_TIMEOUT_S``), so one hung fetch cannot hold the hub up.
+    read the cache and answer at once — the entry there, however old, or None — and leave one background fetch for that
+    URL to a pool of ``SAINT_POOL_MAX`` workers (never two fetches of one URL at once; a different URL waits its turn).
+    A fetch that finishes caches its value; one that fails leaves the old value alone and puts the reason in
+    ``last_error``, which the report shows as "local —" rather than guessing, and the next request retries. The fetch
+    runs on a worker thread, never on the hub's event loop, and carries a deadline of its own (``timeout``,
+    ``SAINT_TIMEOUT_S``) on top of httpx's, so a Saint that is slow or down costs the hub its freshness, not its
+    answers. A fetch that misses its deadline has given up by then; the answer that arrives later is dropped.
     """
 
     def __init__(self, url: str, timeout: float = SAINT_TIMEOUT_S, ttl: float = SAINT_TTL_S, transport: Any = None,
                  pool_max: int = SAINT_POOL_MAX, pool_factory: Any = None):
         self.url, self.timeout, self.ttl, self.transport = (url or "").rstrip("/"), timeout, ttl, transport
-        self.last_error: str | None = None
-        self._cache: dict[Any, tuple[float, Any]] = {}
+        self.last_error: str | None = None             # why the newest fetch failed: the report's "local —" reason
+        self._cache: dict[Any, tuple[float, Any]] = {}  # params -> (when, value): a stale one still answers
         self._lock = threading.Lock()                   # cache and fetch flags share one lock; nothing here blocks
-        self._pending: dict[Any, int] = {}             # params -> fetches queued for it, not yet running
+        self._pending: set[Any] = set()                # params a fetch is queued for, not yet running
         self._inflight: set[Any] = set()               # params whose fetch is running now
         self._slots = max(1, int(pool_max))
-        self._pool = None                             # a ThreadPoolExecutor, made on first use
-        self._pool_factory = pool_factory
+        self._pool = None                             # the fetch pool, made on first use
+        self._pool_factory = pool_factory             # ``pool_factory(max_workers=n)`` -> something with .submit/.shutdown
         self._closed = False
 
     @staticmethod
@@ -203,67 +204,84 @@ class SaintUsage:
         return self._get({"session": sid}) if sid else None
 
     def _get(self, params: dict[str, str]) -> dict[str, Any] | None:
-        """The cached value for ``params`` now, whatever its age; a missing or expired one schedules a background fetch
-        and still returns what there is (None). Never waits."""
+        """The cached value for ``params`` now, however old it is, and one background fetch scheduled when it is stale
+        or missing. Never waits: a request reads the cache and moves on."""
         if not self.url:
             return None
         key = (self.url, tuple(sorted(params.items())))
         with self._lock:
             hit = self._cache.get(key)
-            self._schedule(key)
+            if not hit or time.time() - hit[0] >= self.ttl:
+                self._schedule(key)
+            self._drain()
         return hit[1] if hit else None
 
     def _schedule(self, key: Any) -> None:
-        """Queue a fetch for ``key`` when its cached value is stale and none is queued or running for it. Under
-        ``_lock``; does no I/O."""
-        if key in self._inflight or self._pending.get(key):
+        """Ask for a fetch of ``key`` when none is queued or running for it. Under ``_lock``; does no I/O."""
+        if key in self._inflight or key in self._pending:
             return
-        hit = self._cache.get(key)
-        if hit and time.time() - hit[0] < self.ttl:
-            return
-        self._pending[key] = 1
-        self._dispatch(key)
+        self._pending.add(key)
+        self._pool_for()
 
-    def _dispatch(self, key: Any) -> None:
-        """Hand ``key`` to a worker thread (off the event loop) when one is free; otherwise it stays queued for the
-        fetch now running to take up. Under ``_lock``; does no I/O."""
-        if self._closed:
-            return
-        pool = self._pool
-        if pool is None:
-            pool = self._pool = self._pool_factory() if self._pool_factory else concurrent.futures.ThreadPoolExecutor(
-                max_workers=self._slots, thread_name_prefix="saint-usage")
-        try:
-            pool.submit(self._fetch, key)
-        except RuntimeError:
-            self._pending.pop(key, None)             # the pool is gone: the next request schedules it again
-            return
-        self._inflight.add(key)
+    def _pool_for(self) -> None:
+        """The fetch pool, made on first use with the workers it was asked for. Under ``_lock``; does no I/O."""
+        if self._pool is None:
+            self._pool = (self._pool_factory(self._slots) if self._pool_factory else
+                          concurrent.futures.ThreadPoolExecutor(max_workers=self._slots, thread_name_prefix="saint-fetch"))
+
+    def _drain(self) -> None:
+        """Start a fetch for every queued key a worker can take. Under ``_lock``; does no I/O — the HTTP call belongs
+        to the worker thread. A key is only marked running once its fetch is handed over: a pool that refuses the work
+        (gone, or out of threads) leaves the key queued rather than stranded as running, which would stop that URL
+        being fetched again for the life of the process."""
+        while self._pool is not None and self._pending and len(self._inflight) < self._slots:
+            key = next(iter(self._pending))
+            try:
+                self._pool.submit(self._fetch, key)
+            except RuntimeError as e:                            # the pool is gone, or it could not start a thread
+                self._fail(e)
+                break
+            self._pending.discard(key)
+            self._inflight.add(key)
 
     def _fetch(self, key: Any) -> None:
-        """One fetch, on a pool worker: store what it answers, keep the old value and say why when it fails. The HTTP
-        call runs on its own thread and gives up at ``timeout`` — the worker never waits past it, so a hung SAINT
-        cannot hold one of the pool's workers; that fetch is retried by the next request."""
+        """One fetch, on a pool worker: store what it answers, keep the old value and say why when it fails.
+
+        The HTTP call runs on its own thread, which carries httpx's timeout, and the worker waits for it up to
+        ``timeout`` as well: a deadline the fetch owes the pool, so a Saint that stops answering holds a worker for at
+        most that long and the queue behind it moves. A fetch that misses it is given up on — the late answer is
+        dropped and the next request retries — which is what a request would have done with a Saint that took minutes."""
         params = dict(key[1])
         fut: concurrent.futures.Future = concurrent.futures.Future()
-        threading.Thread(target=self._run_fetch, args=(params, fut), name="saint-fetch", daemon=True).start()
+        thread = threading.Thread(target=self._run, args=(params, fut), name="saint-fetch", daemon=True)
         try:
-            data = fut.result(timeout=self.timeout)
-        except Exception as e:                          # noqa: BLE001 - TimeoutError, ConnectError, …: not ours to raise
-            self.last_error = f"{type(e).__name__}: {e}"
+            thread.start()
+        except RuntimeError as e:                       # no thread left to run it on
+            self._fail(e)
         else:
-            self.last_error = None
-            with self._lock:
-                self._cache[key] = (time.time(), data)
+            answer = None
+            try:
+                answer = fut.result(timeout=self.timeout)
+            except Exception as e:                      # noqa: BLE001 - TimeoutError, ConnectError, …: not ours to raise
+                self._fail(e)
+            if answer is not None:                      # a failure leaves the value it would have replaced alone
+                with self._lock:
+                    self._cache[key] = (time.time(), answer)
+                    self.last_error = None
         finally:
             self._done(key)
 
-    def _run_fetch(self, params: dict[str, str], fut: concurrent.futures.Future) -> None:
+    def _run(self, params: dict[str, str], fut: concurrent.futures.Future) -> None:
         """The fetch on its own thread: resolves ``fut`` with the answer, or with whatever went wrong."""
         try:
             fut.set_result(self._fetch_sync(self.url, params, self.timeout))
-        except BaseException as e:                      # noqa: BLE001 - anything the client raises goes to the caller
+        except BaseException as e:                      # noqa: BLE001 - anything the client raises belongs to the fetch
             fut.set_exception(e)
+
+    def _fail(self, e: Exception) -> None:
+        """Record why a fetch failed. The value it would have replaced stays in the cache: a Saint that is down costs
+        the report its freshness, not its last good number."""
+        self.last_error = f"{type(e).__name__}: {e}"
 
     def _fetch_sync(self, url: str, params: dict[str, str], timeout: float) -> dict[str, Any]:
         """The HTTP call itself: GET ``url`` with ``params``, the answer as a dict. Raises whatever httpx raises."""
@@ -275,16 +293,10 @@ class SaintUsage:
         return data if isinstance(data, dict) else {"totals": data}
 
     def _done(self, key: Any) -> None:
-        """A fetch for ``key`` ended, however it ended: free its slot and start one queued for it. Under ``_lock``."""
+        """A fetch for ``key`` ended, however it ended: free its worker and start a queued fetch with it. Under
+        ``_lock``; does no I/O."""
         self._inflight.discard(key)
-        n = self._pending.get(key, 0)
-        if n > 1:
-            self._pending[key] = n - 1
-        else:
-            self._pending.pop(key, None)
-        for k in list(self._pending):
-            if self._pending[k] and k not in self._inflight:
-                self._dispatch(k)
+        self._drain()
 
     def close(self) -> None:
         """Stop the fetch pool (the hub app's shutdown). Queued fetches die with it, and none is scheduled after."""
