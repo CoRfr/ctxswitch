@@ -51,6 +51,7 @@ async def test_recap_made_once_per_anchor_and_stored(tmp_path):
     assert any(x["recap"] for x in store.sessions())                     # listed sessions carry it too
     body = seat.bodies[0]
     assert body["model"] == "saint-local-text" and body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["reasoning_effort"] == "none"
     assert body["response_format"]["json_schema"]["strict"] is True
     user_msg = body["messages"][1]["content"]
     assert "add a recap line to the TUI" in user_msg and "Shall I put it above LAST EXCHANGE?" in user_msg

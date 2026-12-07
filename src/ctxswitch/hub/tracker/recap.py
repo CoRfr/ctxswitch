@@ -138,6 +138,7 @@ class Recapper:
         }
         if self.seat.disable_thinking:
             body["chat_template_kwargs"] = {"enable_thinking": False}
+            body["reasoning_effort"] = "none"
         async with httpx.AsyncClient(transport=self.transport, timeout=60) as c:
             r = await c.post(self.seat.url.rstrip("/") + "/chat/completions", json=body,
                              headers={"Authorization": f"Bearer {self.seat.api_key}"})
